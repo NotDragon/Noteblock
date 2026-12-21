@@ -191,6 +191,7 @@ class InteractionController(
      *  main thread, so a tap on a not-yet-parsed page returns false and opens the link a moment later
      *  once it is ready. */
     var onLinkTap: ((pageIndex: Int, pageLocal: Pt) -> Boolean)? = null
+    var onAiSourceItemsDeleted: ((Collection<CanvasItem>) -> Unit)? = null
 
     /** The view was panned or pinched by hand, as distinct from moved by the app. */
     var onUserMovedView: (() -> Unit)? = null
@@ -1771,6 +1772,7 @@ class InteractionController(
         simplifyForCommit(stroke)
         val items = taken.filterIsInstance<CanvasItem>().sortedBy { item -> page.items.indexOfFirst { it === item } }
         var dirty: Rect? = null
+        onAiSourceItemsDeleted?.invoke(items)
         for (item in items) {
             page.items.remove(item)
             val b = item.paintBounds()
@@ -1862,6 +1864,7 @@ class InteractionController(
         var dirty = unfillOnPage(page, cx, cy, radius)
         val toRemove = page.items.filter { EraseRule.takes(it, cx, cy, radius) }
         if (toRemove.isEmpty()) return dirty
+        onAiSourceItemsDeleted?.invoke(toRemove)
         for (item in toRemove) {
             page.items.remove(item)
             eraseRemovals.add(page to item)
@@ -3265,6 +3268,7 @@ class InteractionController(
         if (page != null && onPage) {
             if (item.text.isBlank()) {
                 val steps = history.takeLastWhile { it === add || (surface != null && it in surface.recorded) }
+                onAiSourceItemsDeleted?.invoke(listOf(item))
                 page.items.removeAll { it === item }
                 if (!isNew) history.push(CompositeCommand(steps + EraseItems(listOf(page to item))))
             } else {
@@ -4037,6 +4041,7 @@ class InteractionController(
     fun deleteSelection() {
         if (selection.isEmpty()) return
         val removals = selection.map { state.document.pages[it.pageIndex] to it.item }
+        onAiSourceItemsDeleted?.invoke(removals.map { it.second })
         for ((page, item) in removals) page.items.remove(item)
         history.push(EraseItems(removals))
         state.document.dirty = true

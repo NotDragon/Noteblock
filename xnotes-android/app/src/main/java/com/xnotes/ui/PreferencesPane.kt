@@ -731,6 +731,10 @@ fun PreferencesPane(
             OpenAiKeySettings()
 
             HorizontalDivider(color = palette.border.toComposeColor())
+            SectionTitle(stringResource(R.string.pref_noteblock_service))
+            NotebookServiceSettingsUi()
+
+            HorizontalDivider(color = palette.border.toComposeColor())
             SectionTitle(stringResource(R.string.pref_backup))
             Text(stringResource(R.string.pref_backup_help), color = palette.textDim.toComposeColor(), fontSize = 12.sp)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -775,6 +779,34 @@ fun PreferencesPane(
             delay(16L)
         }
     }
+}
+
+@Composable
+private fun NotebookServiceSettingsUi() {
+    val context = LocalContext.current
+    val settings = remember(context) { com.xnotes.core.math.NotebookServiceSettings(context) }
+    var url by remember { mutableStateOf(settings.url) }
+    var token by remember { mutableStateOf("") }
+    var configured by remember { mutableStateOf(settings.hasToken()) }
+    var status by remember { mutableStateOf("") }
+    val palette = LocalPalette.current
+    Text(stringResource(R.string.pref_noteblock_service_help), color = palette.textDim.toComposeColor(), fontSize = 12.sp)
+    OutlinedTextField(url, { url = it }, singleLine = true, modifier = Modifier.width(320.dp),
+        label = { Text(stringResource(R.string.pref_service_url)) })
+    OutlinedTextField(token, { token = it }, singleLine = true, modifier = Modifier.width(320.dp),
+        label = { Text(stringResource(R.string.pref_service_token)) },
+        placeholder = { if (configured) Text(stringResource(R.string.pref_service_saved)) })
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        TextButton(onClick = {
+            runCatching { settings.save(url, token) }
+                .onSuccess { configured = true; token = ""; status = context.getString(R.string.pref_service_saved) }
+                .onFailure { status = it.message ?: context.getString(R.string.pref_service_error) }
+        }) { Text(stringResource(R.string.pref_service_save)) }
+        if (configured) TextButton(onClick = {
+            settings.clear(); configured = false; url = ""; token = ""; status = ""
+        }) { Text(stringResource(R.string.pref_service_remove)) }
+    }
+    if (status.isNotBlank()) Text(status, color = palette.textDim.toComposeColor(), fontSize = 12.sp)
 }
 
 @Composable

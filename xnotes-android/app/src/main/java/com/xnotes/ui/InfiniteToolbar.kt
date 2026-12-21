@@ -55,6 +55,7 @@ fun InfiniteToolbar(
     onInsertAudio: () -> Unit = {},
     onRecordAudio: () -> Unit = {},
     onTakePhoto: () -> Unit = {},
+    onCalculator: () -> Unit = {},
     tabs: OpenTabs? = null,
 ) {
     // The stroke tools use the same designed drawables the paged toolbar does, so a pen looks like
@@ -146,6 +147,8 @@ fun InfiniteToolbar(
                         ),
                         onAudioFromFile = onInsertAudio,
                         onRecord = onRecordAudio,
+                        extraRows = listOf(InsertRow(XnotesIcons.calculator,
+                            stringResource(R.string.calculator_title)) { onCalculator() }),
                     )
 
                     ToolbarItem.COLORS ->

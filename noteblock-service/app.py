@@ -71,11 +71,55 @@ def expression(source: str):
 
 
 class Calculation(BaseModel):
-    expression: str = Field(max_length=400)
+    expression: str = Field(max_length=1200)
     operation: str = "simplify"
     variable: str = "x"
     lower: str | None = None
     upper: str | None = None
+
+
+def normalize_equations(source: str) -> str:
+    """Accept the layout wrappers returned by handwriting recognition."""
+    source = source.strip()
+    for opening, closing in (("$$", "$$"), ("$", "$"), (r"\[", r"\]"), (r"\(", r"\)")):
+        if source.startswith(opening) and source.endswith(closing):
+            source = source[len(opening):-len(closing)].strip()
+    source = re.sub(r"\\(?:begin|end)\{(?:cases|aligned|align\*?)\}", "", source)
+    source = source.replace(r"\left\{", "").replace(r"\right.", "")
+    source = source.replace(r"\\", "\n").replace("&", "")
+    lines = (line.strip().rstrip("\\").rstrip() for line in source.splitlines())
+    return "\n".join(line for line in lines if line)
+
+
+def solve_system(source: str) -> dict[str, str]:
+    lines = [line.strip() for line in re.split(r"[;\n]+", source) if line.strip()]
+    if not 2 <= len(lines) <= 4:
+        raise ValueError("Enter 2 to 4 equations, one per line")
+    equations = []
+    for line in lines:
+        if line.count("=") != 1:
+            raise ValueError("Each line must contain one equals sign")
+        left, right = line.split("=", 1)
+        equations.append(expression(left.strip()) - expression(right.strip()))
+    symbols = sorted(set().union(*(value.free_symbols for value in equations)), key=str)
+    if not symbols or len(symbols) > 4:
+        raise ValueError("Use 1 to 4 variables: x, y, z, or t")
+    solutions = sp.solve(equations, symbols, dict=True)
+    if not solutions:
+        return {"status": "success", "exact": "No solutions", "numerical": "",
+                "latex": r"\varnothing"}
+    exact_groups = []
+    numerical_groups = []
+    latex_groups = []
+    for solution in solutions:
+        assigned = [(symbol, solution[symbol]) for symbol in symbols if symbol in solution]
+        exact_groups.append(", ".join(f"{symbol} = {value}" for symbol, value in assigned))
+        numerical_groups.append(", ".join(f"{symbol} ≈ {sp.N(value, 12)}" for symbol, value in assigned))
+        latex_groups.append(r"\begin{aligned}" + r" \\ ".join(
+            f"{sp.latex(symbol)} &= {sp.latex(value)}" for symbol, value in assigned) + r"\end{aligned}")
+    return {"status": "success", "exact": "\n".join(exact_groups),
+            "numerical": "\n".join(numerical_groups),
+            "latex": r"\quad\text{or}\quad".join(latex_groups)}
 
 
 @app.post("/api/calculate")
@@ -85,7 +129,9 @@ def calculate(request: Calculation, x_noteblock_token: str | None = Header(defau
     if variable is None:
         raise HTTPException(400, "Unsupported variable")
     try:
-        source = request.expression
+        source = normalize_equations(request.expression)
+        if request.operation == "solve_system" or (request.operation == "solve" and source.count("=") >= 2):
+            return solve_system(source)
         if request.operation == "solve" and "=" in source:
             left, right = source.split("=", 1)
             value = expression(left) - expression(right)
@@ -111,7 +157,7 @@ def calculate(request: Calculation, x_noteblock_token: str | None = Header(defau
         else:
             exact, latex, numerical = str(result), sp.latex(result), str(sp.N(result, 12))
         return {"status": "success", "exact": exact, "numerical": numerical, "latex": latex}
-    except (ValueError, SyntaxError, TypeError, ZeroDivisionError, OverflowError) as error:
+    except (ValueError, SyntaxError, TypeError, ZeroDivisionError, OverflowError, NotImplementedError) as error:
         raise HTTPException(400, str(error)) from error
 
 

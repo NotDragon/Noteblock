@@ -18,6 +18,7 @@ import java.math.BigInteger
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
@@ -206,7 +207,7 @@ class ChatGptPlanAuth(private val context: Context, private val store: ChatGptPl
         val verifier = randomToken(48)
         val challenge = b64(MessageDigest.getInstance("SHA-256").digest(verifier.toByteArray(Charsets.US_ASCII)))
         loopbackServer().use { server ->
-            server.soTimeout = 240_000
+            server.soTimeout = CALLBACK_TIMEOUT_MS
             val redirect = "http://127.0.0.1:${server.localPort}/auth/callback"
             val registering = registeredClientId == null
             val authUri = Uri.parse(AUTH_URL).buildUpon()
@@ -327,14 +328,24 @@ class ChatGptPlanAuth(private val context: Context, private val store: ChatGptPl
 
     private fun awaitCallback(server: ServerSocket, expectedState: String): Map<String, String> {
         while (true) {
-            server.accept().use { socket ->
-                socket.soTimeout = 10_000
-                val reader = socket.getInputStream().bufferedReader(Charsets.US_ASCII)
-                val requestLine = reader.readLine().orEmpty()
-                val path = requestLine.split(' ').getOrNull(1).orEmpty()
-                // Consume request headers before replying; some Android browsers otherwise keep
-                // the loopback navigation pending while they finish writing the request.
-                while (reader.readLine()?.isNotEmpty() == true) Unit
+            val socket = try {
+                server.accept()
+            } catch (_: SocketTimeoutException) {
+                throw IOException("ChatGPT sign-in timed out. Return to Xnotes and try again.")
+            }
+            socket.use callbackSocket@ {
+                // Chrome can preconnect and abandon a socket without sending a request. Such a
+                // connection must not end the listener before the real OAuth callback arrives.
+                val path = try {
+                    socket.soTimeout = 10_000
+                    val reader = socket.getInputStream().bufferedReader(Charsets.US_ASCII)
+                    val requestLine = reader.readLine().orEmpty()
+                    if (!requestLine.startsWith("GET ")) return@callbackSocket
+                    while (reader.readLine()?.isNotEmpty() == true) Unit
+                    requestLine.split(' ').getOrNull(1).orEmpty()
+                } catch (_: IOException) {
+                    return@callbackSocket
+                }
                 val uri = Uri.parse("http://127.0.0.1$path")
                 val params = uri.queryParameterNames.associateWith { key -> uri.getQueryParameter(key).orEmpty() }
                 val validPath = path.substringBefore('?') == "/auth/callback"
@@ -347,11 +358,15 @@ class ChatGptPlanAuth(private val context: Context, private val store: ChatGptPl
                 val message = if (validState && validPath) "You can return to Xnotes." else "This sign-in request is not valid. Return to Xnotes and try again."
                 val body = "<!doctype html><meta charset=utf-8><title>Xnotes sign-in</title><p>$message</p>"
                 val bytes = body.toByteArray(Charsets.UTF_8)
-                socket.getOutputStream().apply {
-                    write(("HTTP/1.1 $status\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\nContent-Length: ${bytes.size}\r\n\r\n").toByteArray(Charsets.US_ASCII))
-                    write(bytes)
-                    flush()
+                runCatching {
+                    socket.getOutputStream().apply {
+                        write(("HTTP/1.1 $status\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\nContent-Length: ${bytes.size}\r\n\r\n").toByteArray(Charsets.US_ASCII))
+                        write(bytes)
+                        flush()
+                    }
                 }
+                // A browser may close the socket after sending the code. Its failure to read our
+                // confirmation page must not discard a valid authorization callback.
                 if (validPath && validState) return params
             }
         }
@@ -429,6 +444,7 @@ class ChatGptPlanAuth(private val context: Context, private val store: ChatGptPl
     private fun b64decode(value: String) = Base64.decode(value, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
 
     companion object {
+        private const val CALLBACK_TIMEOUT_MS = 10 * 60 * 1000
         private const val DYNAMIC_CLIENT_ID = "dynamic_agent_client"
         private const val AUTH_URL = "https://auth.openai.com/api/accounts/authorize"
         private const val TOKEN_URL = "https://auth.openai.com/api/accounts/oauth/token"

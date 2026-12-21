@@ -858,7 +858,7 @@ class DocumentCodec(
                     } else if (name == MarkupsXfdf.ENTRY_NAME) {
                         markupBytes = readAtMost(zis, MarkupsXfdf.MAX_BYTES)
                     } else if (name == AiDocumentStateCodec.ENTRY) {
-                        aiStateBytes = readAtMost(zis, 2 * 1024 * 1024)
+                        aiStateBytes = readAtMost(zis, 16 * 1024 * 1024)
                     } else if (name.startsWith(TEMPLATE_DIR) && name.endsWith(TEMPLATE_EXT)) {
                         val key = name.substring(TEMPLATE_DIR.length, name.length - TEMPLATE_EXT.length)
                         val bytes = readAtMost(zis, TemplateReader.MAX_BYTES)

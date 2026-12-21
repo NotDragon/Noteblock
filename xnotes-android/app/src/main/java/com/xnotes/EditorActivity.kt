@@ -26,6 +26,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -49,14 +50,23 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.foundation.Image
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -65,11 +75,13 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.geometry.Rect as ComposeRect
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.toArgb
@@ -89,6 +101,13 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.zIndex
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -98,7 +117,22 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
 import com.xnotes.R
+import com.xnotes.ai.AiProviderEvent
+import com.xnotes.ai.AiRequest
+import com.xnotes.ai.AiSelection
+import com.xnotes.ai.AiSourceFingerprint
+import com.xnotes.ai.ChatGptPlanAuth
+import com.xnotes.ai.ChatGptPlanSessionStore
+import com.xnotes.ai.OpenAiCredentialStore
+import com.xnotes.ai.OpenAiModelPreference
+import com.xnotes.ai.OpenAiResponsesClient
 import com.xnotes.canvas.StylusButtonLatch
+import com.xnotes.core.model.AiConversationMessage
+import com.xnotes.core.model.AiConversationRole
+import com.xnotes.core.model.AiBubble
+import com.xnotes.core.model.AiButtonPosition
+import com.xnotes.core.model.AiRegionAnchor
+import com.xnotes.core.model.AiSourceRef
 import com.xnotes.ui.DialogButton
 import com.xnotes.ui.Editor
 import com.xnotes.ui.Toolbar
@@ -111,6 +145,7 @@ import com.xnotes.ui.theme.XnotesTheme
 import com.xnotes.ui.theme.toComposeColor
 import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 /** Minimum time the Classic icon's launch loader stays up, so its animation is seen even when the session restores at once. */
@@ -118,6 +153,79 @@ private const val MIN_LOADER_MS = 600L
 
 /** How long the maths waits for the font bytes it measures with before going without. */
 private const val MATH_FONT_WAIT_MS = 1500L
+
+/** One explicit selection request and the answer currently shown over its editor pane. */
+private class AiAnswerState(val id: String, val pane: Editor, val selection: AiSelection) {
+    var answer by mutableStateOf("")
+    var question by mutableStateOf("")
+    var error by mutableStateOf<String?>(null)
+    var busy by mutableStateOf(false)
+    var followUp by mutableStateOf("")
+    var history by mutableStateOf(emptyList<AiConversationMessage>())
+    var job: Job? = null
+}
+
+private data class PendingAiInsertion(
+    val pane: Editor,
+    val selection: AiSelection,
+    val answer: String,
+    val temporarySource: Boolean,
+)
+
+private class PendingMathRecognition(val pane: Editor, val selection: AiSelection) {
+    var latex by mutableStateOf("")
+    var busy by mutableStateOf(true)
+    var error by mutableStateOf<String?>(null)
+    var job: Job? = null
+}
+
+private class SelectionMathTask(val id: String, val pane: Editor, val selection: AiSelection?,
+                                initialOperation: String) {
+    val documentId = aiDocumentId(pane)
+    var operation by mutableStateOf(initialOperation)
+    var expression by mutableStateOf("")
+    var answer by mutableStateOf<com.xnotes.core.math.CasAnswer?>(null)
+    var error by mutableStateOf<String?>(null)
+    var busy by mutableStateOf(true)
+    var job: Job? = null
+}
+
+private fun aiDocumentId(pane: Editor): String = if (pane.canvasOpen)
+    "canvas-${System.identityHashCode(pane.infinite.document)}"
+else "note-${System.identityHashCode(pane.state.document)}"
+
+private class AiBubbleChrome {
+    var openId by mutableStateOf<String?>(null)
+    var paneCoordinates: LayoutCoordinates? = null
+    val buttonRects = mutableMapOf<String, ComposeRect>()
+    var panelRect: ComposeRect? = null
+
+    fun close() { openId = null; panelRect = null }
+}
+
+/** A bounded JPEG copy remains legible after the selected objects change or disappear. */
+private fun snapshotForBubble(file: java.io.File): String? = runCatching {
+    val original = android.graphics.BitmapFactory.decodeFile(file.path) ?: return@runCatching null
+    val factor = minOf(1f, 1400f / maxOf(original.width, original.height))
+    var bitmap = if (factor < 1f) android.graphics.Bitmap.createScaledBitmap(
+        original, (original.width * factor).toInt().coerceAtLeast(1),
+        (original.height * factor).toInt().coerceAtLeast(1), true) else original
+    var bytes = java.io.ByteArrayOutputStream().use { out ->
+        bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 82, out); out.toByteArray()
+    }
+    while (bytes.size > 600_000 && bitmap.width > 320 && bitmap.height > 320) {
+        val smaller = android.graphics.Bitmap.createScaledBitmap(bitmap, bitmap.width * 3 / 4,
+            bitmap.height * 3 / 4, true)
+        if (bitmap !== original) bitmap.recycle()
+        bitmap = smaller
+        bytes = java.io.ByteArrayOutputStream().use { out ->
+            bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 75, out); out.toByteArray()
+        }
+    }
+    if (bitmap !== original) bitmap.recycle()
+    original.recycle()
+    android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+}.getOrNull()
 
 /** Whether the display has a camera cutout (notch/hole-punch). False below API 29, which has no
  *  cutout API; such devices fall back to fullscreen by default. Also false for a context with no
@@ -422,6 +530,207 @@ private fun EditorScreen(
     val scope = rememberCoroutineScope()
     val resolver = context.contentResolver
     val rwFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+    val aiSessions = remember { mutableStateMapOf<String, AiAnswerState>() }
+    var pendingAiInsertion by remember { mutableStateOf<PendingAiInsertion?>(null) }
+    var pendingMathRecognition by remember { mutableStateOf<PendingMathRecognition?>(null) }
+    var pendingCalculatorSelection by remember { mutableStateOf<Pair<Editor, AiSelection>?>(null) }
+    val mathTasks = remember { mutableStateMapOf<String, SelectionMathTask>() }
+    var openMathTaskId by remember { mutableStateOf<String?>(null) }
+    var calculatorPane by remember { mutableStateOf<Editor?>(null) }
+    var calculatorInitial by remember { mutableStateOf("") }
+    var calculatorSelection by remember { mutableStateOf<AiSelection?>(null) }
+    fun startSelectionMath(pane: Editor, selection: AiSelection, operation: String) {
+        val id = java.util.UUID.randomUUID().toString()
+        val task = SelectionMathTask(id, pane, selection, operation)
+        mathTasks[id] = task
+        openMathTaskId = id
+        pendingCalculatorSelection = null
+        task.job = scope.launch {
+            try {
+                val typed = (selection.sourceItems.singleOrNull() as? com.xnotes.core.model.TextItem)
+                    ?.content?.plain?.trim()?.takeIf { it.isNotBlank() && it.length <= 1200 }
+                val recognized = if (typed != null) typed else {
+                    val credentials = OpenAiCredentialStore(context.noBackupFilesDir)
+                    val auth = ChatGptPlanAuth(context, ChatGptPlanSessionStore(context.noBackupFilesDir))
+                    val model = OpenAiModelPreference(context).selectedModel(
+                        auth.hasStoredSession() || auth.hasRegistration())
+                    val provider = com.xnotes.ai.OpenAiMathRecognitionProvider(
+                        OpenAiResponsesClient(credentials, auth, model))
+                    when (val result = provider.recognize(selection)) {
+                        is com.xnotes.ai.MathRecognitionResult.Recognized -> result.latex
+                        is com.xnotes.ai.MathRecognitionResult.Failed -> error(result.reason)
+                    }
+                }
+                task.expression = com.xnotes.core.math.MathInput.normalize(recognized)
+                if (task.operation == "solve" && task.expression.count { it == '=' } >= 2)
+                    task.operation = "solve_system"
+                val local = if (operation == "simplify")
+                    com.xnotes.core.math.BasicMathEngine.evaluate(task.expression) else null
+                val answer = if (local is com.xnotes.core.math.MathResult.Success)
+                    com.xnotes.core.math.CasAnswer(local.exact ?: local.numerical,
+                        local.numerical, local.exact ?: local.numerical)
+                else com.xnotes.core.math.NotebookServiceClient(
+                    com.xnotes.core.math.NotebookServiceSettings(context)).calculate(
+                        task.expression, task.operation)
+                if (mathTasks[id] === task) task.answer = answer
+            } catch (failure: Exception) {
+                if (failure is kotlinx.coroutines.CancellationException) throw failure
+                if (mathTasks[id] === task)
+                    task.error = failure.message ?: context.getString(R.string.calculator_online_failed)
+            } finally {
+                selection.imageFile.delete()
+                task.busy = false
+            }
+        }
+    }
+    fun startManualMath(pane: Editor, expression: String, operation: String, selection: AiSelection?) {
+        val id = java.util.UUID.randomUUID().toString()
+        val task = SelectionMathTask(id, pane, selection, operation)
+        task.expression = com.xnotes.core.math.MathInput.normalize(expression)
+        if (task.operation == "solve" && task.expression.count { it == '=' } >= 2)
+            task.operation = "solve_system"
+        mathTasks[id] = task
+        openMathTaskId = id
+        calculatorPane = null
+        task.job = scope.launch {
+            try {
+                val answer = com.xnotes.core.math.NotebookServiceClient(
+                    com.xnotes.core.math.NotebookServiceSettings(context)).calculate(
+                        task.expression, task.operation)
+                if (mathTasks[id] === task) task.answer = answer
+            } catch (failure: Exception) {
+                if (failure is kotlinx.coroutines.CancellationException) throw failure
+                if (mathTasks[id] === task)
+                    task.error = failure.message ?: context.getString(R.string.calculator_online_failed)
+            } finally { task.busy = false }
+        }
+    }
+    var pendingBubbleDelete by remember { mutableStateOf<Pair<Editor, List<String>>?>(null) }
+    DisposableEffect(editor, editor.secondary) {
+        val panes = listOfNotNull(editor, editor.secondary)
+        panes.forEach { pane ->
+            val deleted: (Collection<com.xnotes.core.model.CanvasItem>) -> Unit = { items ->
+                val removed = items.mapNotNull { item ->
+                    if (pane.canvasOpen) pane.infinite.document.items.indexOfFirst { it === item }
+                        .takeIf { it >= 0 }?.let { AiSourceRef(null, it, AiSourceFingerprint.of(item)) }
+                    else pane.state.document.pages.withIndex().firstNotNullOfOrNull { (index, notePage) ->
+                        notePage.items.indexOfFirst { it === item }.takeIf { it >= 0 }?.let {
+                            AiSourceRef(index, it, AiSourceFingerprint.of(item))
+                        }
+                    }
+                }
+                val state = pane.aiDocumentState()
+                val matches: (AiSourceRef, AiSourceRef) -> Boolean = { source, gone ->
+                    source.pageIndex == gone.pageIndex &&
+                        (if (source.fingerprint != null) source.fingerprint == gone.fingerprint
+                            else source.itemIndex == gone.itemIndex)
+                }
+                val ids = (aiSessions.values.filter { session ->
+                    session.pane === pane && session.selection.sourceItems.any { source -> items.any { it === source } }
+                }.map { it.id } + state.bubbles.filter { bubble ->
+                    bubble.sourceRefs.any { source -> removed.any { matches(source, it) } }
+                }.map { it.id }).distinct()
+                if (ids.isNotEmpty()) pendingBubbleDelete = pane to ids
+                if (removed.isNotEmpty()) scope.launch {
+                    val current = pane.aiDocumentState()
+                    pane.updateAiDocumentState(current.copy(bubbles = current.bubbles.map { bubble ->
+                        bubble.copy(sourceRefs = bubble.sourceRefs.mapNotNull { ref ->
+                            if (removed.any { matches(ref, it) }) null else ref.copy(itemIndex = ref.itemIndex - removed.count {
+                                it.pageIndex == ref.pageIndex && it.itemIndex < ref.itemIndex
+                            })
+                        })
+                    }))
+                }
+            }
+            pane.controller.onAiSourceItemsDeleted = deleted
+            pane.infinite.onAiSourceItemsDeleted = deleted
+        }
+        onDispose { panes.forEach { pane ->
+            pane.controller.onAiSourceItemsDeleted = null
+            pane.infinite.onAiSourceItemsDeleted = null
+        } }
+    }
+    fun updateBubble(pane: Editor, id: String, edit: (AiBubble) -> AiBubble) {
+        val state = pane.aiDocumentState()
+        val updated = state.bubbles.map { if (it.id == id) edit(it) else it }
+        if (updated != state.bubbles) pane.updateAiDocumentState(state.copy(bubbles = updated))
+    }
+    fun selectionFromBubble(pane: Editor, bubble: AiBubble): AiSelection? {
+        val bytes = runCatching { android.util.Base64.decode(bubble.imageBase64, android.util.Base64.DEFAULT) }.getOrNull() ?: return null
+        val file = java.io.File.createTempFile("ai-source-", ".jpg", context.cacheDir).apply { writeBytes(bytes) }
+        val a = bubble.anchor
+        return AiSelection(file, "Help me understand this selection", documentId = aiDocumentId(pane),
+            page = a.pageIndex?.plus(1),
+            anchor = com.xnotes.ai.AiAnchor(a.left, a.top, a.right, a.bottom),
+            pageRef = a.pageIndex?.let { pane.state.document.pages.getOrNull(it) })
+    }
+    fun askOpenAi(session: AiAnswerState, question: String) {
+        if (session.busy) return
+        val first = session.history.isEmpty() && question == session.selection.prompt
+        val prompt = if (first) session.selection.prompt else question.trim()
+        if (prompt.isBlank()) return
+        session.question = if (first) "About the original selection" else question.trim()
+        session.answer = ""
+        session.error = null
+        session.busy = true
+        updateBubble(session.pane, session.id) { it.copy(pending = true, error = null) }
+        session.job = scope.launch {
+            try {
+                val credentials = OpenAiCredentialStore(context.noBackupFilesDir)
+                val planStore = ChatGptPlanSessionStore(context.noBackupFilesDir)
+                val auth = ChatGptPlanAuth(context, planStore)
+                val plan = auth.hasStoredSession() || auth.hasRegistration()
+                val model = OpenAiModelPreference(context).selectedModel(plan)
+                OpenAiResponsesClient(credentials, auth, model).answer(
+                    AiRequest(
+                        prompt = prompt,
+                        imageFile = session.selection.imageFile,
+                        documentId = session.selection.documentId,
+                        page = session.selection.page,
+                        anchor = session.selection.anchor,
+                        history = session.history,
+                        objects = session.selection.objects,
+                    ),
+                ) { event ->
+                    when (event) {
+                        is AiProviderEvent.TextDelta -> session.answer += event.text
+                        is AiProviderEvent.Finished -> {
+                            val finished = session.answer.ifBlank {
+                                event.blocks.filterIsInstance<com.xnotes.ai.AiResponseBlock.Paragraph>()
+                                    .joinToString("\n") { it.text }
+                            }
+                            session.answer = finished
+                            session.history = session.history + AiConversationMessage(AiConversationRole.USER, prompt) +
+                                AiConversationMessage(AiConversationRole.ASSISTANT, finished)
+                            session.followUp = ""
+                            updateBubble(session.pane, session.id) { it.copy(messages = session.history, pending = false, error = null) }
+                        }
+                        is AiProviderEvent.Failed -> {
+                            session.error = event.message
+                            updateBubble(session.pane, session.id) { it.copy(pending = false, error = event.message) }
+                        }
+                        else -> Unit
+                    }
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                session.error = e.message ?: "OpenAI request failed"
+                updateBubble(session.pane, session.id) { it.copy(pending = false, error = session.error) }
+            } finally {
+                session.busy = false
+                session.job = null
+                updateBubble(session.pane, session.id) { it.copy(pending = false) }
+            }
+        }
+    }
+    DisposableEffect(Unit) { onDispose {
+        aiSessions.values.forEach { it.job?.cancel(); it.selection.imageFile.delete() }
+        aiSessions.clear()
+        mathTasks.values.forEach { it.job?.cancel(); it.selection?.imageFile?.delete() }
+        mathTasks.clear()
+        pendingCalculatorSelection?.second?.imageFile?.delete()
+    } }
 
     // Which pane a "Save as" writes: the focused one at the moment the picker opened.
     var savePane by remember { mutableStateOf(editor) }
@@ -465,6 +774,39 @@ private fun EditorScreen(
         if (uris.isNotEmpty()) {
             backstageView = com.xnotes.ui.BackstageView.HOME
             editor.tabs.showHome() // land on backstage to name the single pick, or to run the batch
+        }
+    }
+    var importingWord by remember { mutableStateOf(false) }
+    var convertedWordFile by remember { mutableStateOf<java.io.File?>(null) }
+    val importDocxLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            importingWord = true
+            scope.launch {
+                try {
+                    convertedWordFile?.delete()
+                    val name = displayNameOf(resolver, uri) ?: "Document.docx"
+                    val pdf = com.xnotes.core.math.NotebookServiceClient(
+                        com.xnotes.core.math.NotebookServiceSettings(context)).convertDocx(context, uri, name)
+                    convertedWordFile = pdf
+                    val contentUri = androidx.core.content.FileProvider.getUriForFile(
+                        context, "${context.packageName}.fileprovider", pdf)
+                    editor.requestImport(com.xnotes.core.util.Paths.stem(name), contentUri.toString())
+                    backstageView = com.xnotes.ui.BackstageView.HOME
+                    editor.tabs.showHome()
+                } catch (failure: Exception) {
+                    if (failure is kotlinx.coroutines.CancellationException) throw failure
+                    editor.message = failure.message ?: context.getString(R.string.import_word_failed)
+                } finally { importingWord = false }
+            }
+        }
+    }
+    LaunchedEffect(editor.pendingImport, editor.importing, convertedWordFile) {
+        val file = convertedWordFile ?: return@LaunchedEffect
+        val stagedUri = runCatching { androidx.core.content.FileProvider.getUriForFile(
+            context, "${context.packageName}.fileprovider", file).toString() }.getOrNull()
+        if (!editor.importing && editor.pendingImport?.uri != stagedUri) {
+            file.delete()
+            convertedWordFile = null
         }
     }
     // A PDF "Save as" destination. The note is already rendered into [pendingExportTemp]
@@ -1112,6 +1454,7 @@ private fun EditorScreen(
                 onImportFont = importFont,
                 onBackup = backup,
                 onImportPdf = { importPdfLauncher.launch(arrayOf("application/pdf")) },
+                onImportDocx = { importDocxLauncher.launch(arrayOf("application/vnd.openxmlformats-officedocument.wordprocessingml.document")) },
                 onOpenFile = { uri -> openTreeFile(uri) },
                 onPickRoot = { pickRootLauncher.launch(null) },
                 // A PDF is shared as the file it is; only a note or a canvas has a second form to offer.
@@ -1183,6 +1526,7 @@ private fun EditorScreen(
                     pendingInsert = PendingInsert(pane, at)
                     insertImageLauncher.launch(arrayOf("image/*"))
                 },
+                onCalculator = { pane -> calculatorInitial = ""; calculatorSelection = null; calculatorPane = pane },
                 onInsertCanvasImage = { pane, at ->
                     pendingCanvasInsert = PendingInsert(pane, at)
                     insertCanvasImageLauncher.launch(arrayOf("image/*"))
@@ -1191,6 +1535,99 @@ private fun EditorScreen(
                 onShareImage = { file ->
                     runCatching { launchShare(file, file.nameWithoutExtension, "image/png") }
                         .onFailure { editor.message = context.getString(R.string.err_share_image) }
+                },
+                onAskAi = { pane, selection ->
+                    val image = snapshotForBubble(selection.imageFile)
+                    if (image == null) {
+                        pane.message = context.getString(R.string.err_share_image)
+                        selection.imageFile.delete()
+                    } else {
+                        val id = java.util.UUID.randomUUID().toString()
+                        val a = selection.anchor
+                        val page = selection.page?.minus(1)
+                        val pageSize = page?.let { pane.state.document.pages.getOrNull(it) }
+                        val bubbleX = if (pageSize == null) a.right + 24.0
+                            else (a.right + 24.0).coerceIn(0.0, (pageSize.width - 44.0).coerceAtLeast(0.0))
+                        val bubbleY = if (pageSize == null) a.top
+                            else a.top.coerceIn(0.0, (pageSize.height - 44.0).coerceAtLeast(0.0))
+                        val sources = selection.sourceItems.mapNotNull { item ->
+                            if (pane.canvasOpen) pane.infinite.document.items.indexOfFirst { it === item }
+                                .takeIf { it >= 0 }?.let { AiSourceRef(null, it, AiSourceFingerprint.of(item)) }
+                            else pane.state.document.pages.withIndex().firstNotNullOfOrNull { (index, notePage) ->
+                                notePage.items.indexOfFirst { it === item }.takeIf { it >= 0 }?.let {
+                                    AiSourceRef(index, it, AiSourceFingerprint.of(item))
+                                }
+                            }
+                        }
+                        val bubble = AiBubble(id, AiButtonPosition(page, bubbleX, bubbleY),
+                            AiRegionAnchor(page, a.left, a.top, a.right, a.bottom), image,
+                            pending = true, sourceRefs = sources)
+                        val state = pane.aiDocumentState()
+                        pane.updateAiDocumentState(state.copy(bubbles = state.bubbles + bubble))
+                        AiAnswerState(id, pane, selection).also { aiSessions[id] = it; askOpenAi(it, selection.prompt) }
+                    }
+                },
+                onRecognizeMath = { pane, selection ->
+                    pendingMathRecognition?.let { it.job?.cancel(); it.selection.imageFile.delete() }
+                    val request = PendingMathRecognition(pane, selection)
+                    pendingMathRecognition = request
+                    request.job = scope.launch {
+                        try {
+                            val credentials = OpenAiCredentialStore(context.noBackupFilesDir)
+                            val auth = ChatGptPlanAuth(context, ChatGptPlanSessionStore(context.noBackupFilesDir))
+                            val model = OpenAiModelPreference(context).selectedModel(
+                                auth.hasStoredSession() || auth.hasRegistration())
+                            val provider = com.xnotes.ai.OpenAiMathRecognitionProvider(
+                                OpenAiResponsesClient(credentials, auth, model))
+                            when (val result = provider.recognize(selection)) {
+                                is com.xnotes.ai.MathRecognitionResult.Recognized -> request.latex = result.latex
+                                is com.xnotes.ai.MathRecognitionResult.Failed -> request.error = result.reason
+                            }
+                        } catch (failure: Exception) {
+                            if (failure is kotlinx.coroutines.CancellationException) throw failure
+                            request.error = failure.message ?: context.getString(R.string.math_recognition_failed)
+                        } finally {
+                            request.busy = false
+                        }
+                    }
+                },
+                onCalculateSelection = { pane, selection ->
+                    pendingCalculatorSelection?.second?.imageFile?.delete()
+                    pendingCalculatorSelection = pane to selection
+                },
+                aiSessions = aiSessions,
+                onBubbleMove = { pane, id, x, y -> updateBubble(pane, id) { bubble ->
+                    val page = bubble.position.pageIndex?.let { pane.state.document.pages.getOrNull(it) }
+                    bubble.copy(position = bubble.position.copy(
+                        x = if (page == null) x else x.coerceIn(0.0, (page.width - 44.0).coerceAtLeast(0.0)),
+                        y = if (page == null) y else y.coerceIn(0.0, (page.height - 44.0).coerceAtLeast(0.0)),
+                    ))
+                } },
+                onBubbleQuestion = { pane, bubble, question ->
+                    aiSessions[bubble.id]?.takeIf { it.selection.documentId != aiDocumentId(pane) }?.let {
+                        it.job?.cancel(); it.selection.imageFile.delete(); aiSessions.remove(bubble.id)
+                    }
+                    val session = aiSessions[bubble.id]?.takeIf { it.pane === pane && it.selection.documentId == aiDocumentId(pane) }
+                        ?: selectionFromBubble(pane, bubble)?.let {
+                        AiAnswerState(bubble.id, pane, it).also { s -> s.history = bubble.messages; aiSessions[bubble.id] = s }
+                    }
+                    if (session != null) askOpenAi(session, question)
+                },
+                onBubbleDelete = { pane, id ->
+                    aiSessions.remove(id)?.let { it.job?.cancel(); it.selection.imageFile.delete() }
+                    val state = pane.aiDocumentState()
+                    pane.updateAiDocumentState(state.copy(bubbles = state.bubbles.filterNot { it.id == id }))
+                },
+                onBubbleRename = { pane, id, title -> updateBubble(pane, id) { it.copy(title = title.take(24)) } },
+                onBubbleInsert = { pane, bubble, answer ->
+                    val live = aiSessions[bubble.id]?.takeIf {
+                        it.pane === pane && it.selection.documentId == aiDocumentId(pane)
+                    }?.selection
+                    val selection = live ?: selectionFromBubble(pane, bubble)
+                    if (selection != null) {
+                        pendingAiInsertion?.takeIf { it.temporarySource }?.selection?.imageFile?.delete()
+                        pendingAiInsertion = PendingAiInsertion(pane, selection, answer, live == null)
+                    }
                 },
                 onOpenFile = { _, uri -> openTreeFile(uri) },
                 onAddStickers = { addStickersLauncher.launch(arrayOf("image/*")) },
@@ -1278,9 +1715,369 @@ private fun EditorScreen(
                     }
                 }
             }
+            if (!tabs.home && mathTasks.isNotEmpty() && !editor.tray.preferencesOpen) {
+                val palette = LocalPalette.current
+                Column(Modifier.align(Alignment.BottomEnd).padding(12.dp).width(300.dp),
+                    verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(6.dp)) {
+                    mathTasks.values.filter { it.pane.noteOpen && it.documentId == aiDocumentId(it.pane) }
+                        .forEach { task ->
+                            Column(Modifier.fillMaxWidth()
+                                .border(1.dp, palette.border.toComposeColor(), RoundedCornerShape(12.dp))
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(palette.panel.toComposeColor()).padding(10.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    if (task.busy) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                                    else Icon(XnotesIcons.calculator, contentDescription = null,
+                                        tint = palette.accent.toComposeColor(), modifier = Modifier.size(18.dp))
+                                    Text(if (task.busy) stringResource(R.string.calculator_working)
+                                        else if (task.error != null) stringResource(R.string.calculator_online_failed)
+                                        else stringResource(R.string.calculator_result_ready),
+                                        color = palette.text.toComposeColor(),
+                                        modifier = Modifier.weight(1f).clickable {
+                                            openMathTaskId = if (openMathTaskId == task.id) null else task.id
+                                        }.padding(start = 9.dp))
+                                    Icon(XnotesIcons.close, contentDescription = stringResource(R.string.ai_close),
+                                        tint = palette.textDim.toComposeColor(), modifier = Modifier.size(28.dp)
+                                            .clickable {
+                                                task.job?.cancel(); task.selection?.imageFile?.delete()
+                                                mathTasks.remove(task.id)
+                                                if (openMathTaskId == task.id) openMathTaskId = null
+                                            }.padding(5.dp))
+                                }
+                                if (openMathTaskId == task.id) {
+                                    task.expression.takeIf(String::isNotBlank)?.let {
+                                        Text(it.take(250), color = palette.textDim.toComposeColor(),
+                                            modifier = Modifier.padding(top = 8.dp), maxLines = 5)
+                                    }
+                                    task.error?.let {
+                                        Text(it, color = palette.danger.toComposeColor(), modifier = Modifier.padding(top = 8.dp))
+                                    }
+                                    task.answer?.let { answer ->
+                                        Text(answer.exact, color = palette.text.toComposeColor(),
+                                            modifier = Modifier.padding(top = 8.dp))
+                                        if (!task.pane.readOnly) Text(stringResource(R.string.ai_insert_into_note),
+                                            color = palette.accent.toComposeColor(), modifier = Modifier
+                                                .clickable {
+                                                    if (task.documentId != aiDocumentId(task.pane)) {
+                                                        task.pane.message = context.getString(R.string.ai_document_changed)
+                                                    } else {
+                                                        val body = if (task.operation == "solve_system")
+                                                            "${task.expression.trim()}\n\n${answer.exact}"
+                                                        else "${task.expression} = ${answer.exact}"
+                                                        if (task.pane.insertAiAnswer(body, task.selection,
+                                                                if (task.selection == null) com.xnotes.ai.AiAnswerPlacement.PAGE_CENTER
+                                                                else com.xnotes.ai.AiAnswerPlacement.BELOW_SELECTION)) {
+                                                            mathTasks.remove(task.id)
+                                                            openMathTaskId = null
+                                                        }
+                                                    }
+                                                }.padding(top = 10.dp))
+                                    }
+                                    if (!task.busy && task.expression.isNotBlank())
+                                        Text(stringResource(R.string.calculator_edit_expression),
+                                            color = palette.accent.toComposeColor(), modifier = Modifier
+                                                .clickable {
+                                                    calculatorInitial = task.expression
+                                                    calculatorSelection = task.selection
+                                                    calculatorPane = task.pane
+                                                    mathTasks.remove(task.id)
+                                                    openMathTaskId = null
+                                                }.padding(top = 8.dp))
+                                }
+                            }
+                        }
+                }
+            }
         }
     }
     // A PDF another app has written to since xnotes last did: which version it opens as is asked first.
+    if (importingWord) {
+        com.xnotes.ui.SheetDialog(
+            title = stringResource(R.string.import_word),
+            onDismiss = {},
+            width = 320.dp,
+            text = stringResource(R.string.import_word_wait),
+        ) {
+            androidx.compose.material3.CircularProgressIndicator(modifier = Modifier.size(28.dp))
+        }
+    }
+    pendingBubbleDelete?.let { (pane, ids) ->
+        com.xnotes.ui.SheetDialog(
+            title = stringResource(R.string.ai_delete_linked_title),
+            onDismiss = { pendingBubbleDelete = null },
+            width = 360.dp,
+            text = stringResource(R.string.ai_delete_linked_message),
+            foot = {
+                com.xnotes.ui.DialogButtons {
+                    DialogButton(stringResource(R.string.ai_keep_bubble), onClick = { pendingBubbleDelete = null })
+                    DialogButton(stringResource(R.string.ai_delete_bubble), onClick = {
+                        ids.forEach { id ->
+                            aiSessions.remove(id)?.let { it.job?.cancel(); it.selection.imageFile.delete() }
+                        }
+                        val state = pane.aiDocumentState()
+                        pane.updateAiDocumentState(state.copy(bubbles = state.bubbles.filterNot { it.id in ids }))
+                        pendingBubbleDelete = null
+                    })
+                }
+            },
+        ) { }
+    }
+    pendingAiInsertion?.let { pending ->
+        var draft by remember(pending) { mutableStateOf(pending.answer) }
+        var placement by remember(pending) { mutableStateOf(com.xnotes.ai.AiAnswerPlacement.BELOW_SELECTION) }
+        var separateBlocks by remember(pending) { mutableStateOf(false) }
+        val palette = LocalPalette.current
+        fun dismiss() {
+            if (pending.temporarySource) pending.selection.imageFile.delete()
+            pendingAiInsertion = null
+        }
+        com.xnotes.ui.SheetDialog(
+            title = stringResource(R.string.ai_review_insertion),
+            onDismiss = ::dismiss,
+            width = 400.dp,
+            text = stringResource(R.string.ai_review_insertion_help),
+            foot = {
+                com.xnotes.ui.DialogButtons {
+                    DialogButton(stringResource(R.string.cancel), onClick = ::dismiss)
+                    DialogButton(stringResource(R.string.ai_insert_into_note), com.xnotes.ui.ButtonKind.CONFIRM,
+                        onClick = {
+                            if (pending.selection.documentId != aiDocumentId(pending.pane)) {
+                                pending.pane.message = context.getString(R.string.ai_document_changed)
+                            } else if (draft.isNotBlank() && pending.pane.insertAiAnswer(draft, pending.selection, placement, separateBlocks)) {
+                                pending.pane.message = context.getString(R.string.ai_answer_inserted)
+                            }
+                            dismiss()
+                        })
+                }
+            },
+        ) {
+            OutlinedTextField(draft, { draft = it }, modifier = Modifier.fillMaxWidth(),
+                label = { Text(stringResource(R.string.ai_answer_to_insert)) }, maxLines = 8)
+            listOf(
+                com.xnotes.ai.AiAnswerPlacement.BELOW_SELECTION to R.string.ai_place_below,
+                com.xnotes.ai.AiAnswerPlacement.PAGE_CENTER to R.string.ai_place_center,
+            ).forEach { (choice, label) ->
+                Row(Modifier.fillMaxWidth().clickable { placement = choice }.padding(9.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Icon(if (placement == choice) XnotesIcons.check else XnotesIcons.plus,
+                        contentDescription = null, tint = palette.accent.toComposeColor(),
+                        modifier = Modifier.size(20.dp))
+                    Text(stringResource(label), color = palette.text.toComposeColor(),
+                        modifier = Modifier.padding(start = 8.dp))
+                }
+            }
+            Row(Modifier.fillMaxWidth().clickable { separateBlocks = !separateBlocks }.padding(9.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Icon(if (separateBlocks) XnotesIcons.check else XnotesIcons.plus,
+                    contentDescription = null, tint = palette.accent.toComposeColor(),
+                    modifier = Modifier.size(20.dp))
+                Text(stringResource(R.string.ai_separate_blocks), color = palette.text.toComposeColor(),
+                    modifier = Modifier.padding(start = 8.dp))
+            }
+        }
+    }
+    pendingCalculatorSelection?.let { (pane, selection) ->
+        val palette = LocalPalette.current
+        val typed = (selection.sourceItems.singleOrNull() as? com.xnotes.core.model.TextItem)
+            ?.content?.plain?.trim()
+        var operation by remember(selection) {
+            mutableStateOf(if ((typed?.count { it == '=' } ?: 0) >= 2) "solve_system" else "solve")
+        }
+        fun dismiss() {
+            selection.imageFile.delete()
+            pendingCalculatorSelection = null
+        }
+        com.xnotes.ui.SheetDialog(
+            title = stringResource(R.string.calculate_selection),
+            onDismiss = ::dismiss,
+            width = 370.dp,
+            text = stringResource(R.string.calculate_selection_help),
+            foot = {
+                com.xnotes.ui.DialogButtons {
+                    DialogButton(stringResource(R.string.cancel), onClick = ::dismiss)
+                    DialogButton(stringResource(R.string.calculator_start), com.xnotes.ui.ButtonKind.CONFIRM) {
+                        if (selection.documentId != aiDocumentId(pane)) {
+                            pane.message = context.getString(R.string.ai_document_changed)
+                            dismiss()
+                        } else startSelectionMath(pane, selection, operation)
+                    }
+                }
+            },
+        ) {
+            typed?.takeIf(String::isNotBlank)?.let {
+                Text(it.take(160), color = palette.textDim.toComposeColor(), maxLines = 3)
+            }
+            listOf(listOf("solve", "solve_system"),
+                listOf("simplify", "factor", "expand"),
+                listOf("differentiate", "integrate")).forEach { operations ->
+                Row(Modifier.fillMaxWidth()) {
+                    operations.forEach { choice ->
+                        Text(if (choice == "solve_system") stringResource(R.string.calculator_solve_system)
+                            else choice.replaceFirstChar(Char::uppercase),
+                            color = (if (operation == choice) palette.accent else palette.text).toComposeColor(),
+                            modifier = Modifier.clickable { operation = choice }.padding(9.dp))
+                    }
+                }
+            }
+        }
+    }
+    pendingMathRecognition?.let { pending ->
+        val palette = LocalPalette.current
+        fun dismiss() {
+            pending.job?.cancel()
+            pending.selection.imageFile.delete()
+            pendingMathRecognition = null
+        }
+        com.xnotes.ui.SheetDialog(
+            title = stringResource(R.string.recognize_math),
+            onDismiss = ::dismiss,
+            width = 400.dp,
+            text = stringResource(R.string.recognize_math_help),
+            foot = {
+                com.xnotes.ui.DialogButtons {
+                    DialogButton(stringResource(R.string.cancel), onClick = ::dismiss)
+                    if (!pending.busy && pending.latex.isNotBlank()) {
+                        DialogButton(stringResource(R.string.calculator_title)) {
+                            if (pending.selection.documentId != aiDocumentId(pending.pane)) {
+                                pending.pane.message = context.getString(R.string.ai_document_changed)
+                            } else {
+                                calculatorInitial = pending.latex
+                                calculatorSelection = pending.selection
+                                calculatorPane = pending.pane
+                                dismiss()
+                            }
+                        }
+                        DialogButton(stringResource(R.string.ai_insert_into_note), com.xnotes.ui.ButtonKind.CONFIRM) {
+                            if (pending.selection.documentId != aiDocumentId(pending.pane)) {
+                                pending.pane.message = context.getString(R.string.ai_document_changed)
+                            } else if (pending.pane.insertAiAnswer("\$\$\n${pending.latex}\n\$\$", pending.selection)) {
+                                dismiss()
+                            }
+                        }
+                    }
+                }
+            },
+        ) {
+            if (pending.busy) {
+                androidx.compose.material3.CircularProgressIndicator(modifier = Modifier.size(28.dp))
+            } else {
+                pending.error?.let { Text(it, color = palette.danger.toComposeColor()) }
+                OutlinedTextField(pending.latex, { pending.latex = it.take(4000) },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text(stringResource(R.string.latex)) }, maxLines = 6)
+                if (pending.latex.isNotBlank()) {
+                    com.xnotes.ui.MarkdownContent("\$\$\n${pending.latex}\n\$\$", Modifier.fillMaxWidth())
+                }
+            }
+        }
+    }
+    calculatorPane?.let { pane ->
+        var expression by remember(pane, calculatorInitial) { mutableStateOf(calculatorInitial) }
+        var useExact by remember(pane) { mutableStateOf(true) }
+        var casOperation by remember(pane, calculatorInitial) {
+            mutableStateOf(if (calculatorInitial.count { it == '=' } >= 2) "solve_system" else "simplify")
+        }
+        val result = remember(expression) { com.xnotes.core.math.BasicMathEngine.evaluate(expression) }
+        val palette = LocalPalette.current
+        val source = calculatorSelection?.takeIf { it.documentId == aiDocumentId(pane) }
+        val placement = if (source == null) com.xnotes.ai.AiAnswerPlacement.PAGE_CENTER
+            else com.xnotes.ai.AiAnswerPlacement.BELOW_SELECTION
+        com.xnotes.ui.SheetDialog(
+            title = stringResource(R.string.calculator_title),
+            onDismiss = { calculatorPane = null },
+            width = 400.dp,
+            text = stringResource(R.string.calculator_help),
+            foot = {
+                com.xnotes.ui.DialogButtons {
+                    DialogButton(stringResource(R.string.cancel)) { calculatorPane = null }
+                    if (expression.isNotBlank()) {
+                        DialogButton(stringResource(R.string.calculator_online_run)) {
+                            startManualMath(pane, expression, casOperation, source)
+                        }
+                    }
+                    if (result is com.xnotes.core.math.MathResult.Success) {
+                        DialogButton(stringResource(R.string.ai_insert_into_note), com.xnotes.ui.ButtonKind.CONFIRM) {
+                            val answer = if (useExact) result.exact ?: result.numerical else result.numerical
+                            if (pane.insertAiAnswer("$expression = $answer", source, placement)) {
+                                calculatorPane = null
+                            }
+                        }
+                    }
+                }
+            },
+        ) {
+            OutlinedTextField(expression, {
+                expression = it.take(1200)
+                if (expression.count { char -> char == '=' } >= 2) casOperation = "solve_system"
+            }, modifier = Modifier.fillMaxWidth(),
+                label = { Text(stringResource(R.string.calculator_expression)) }, maxLines = 5)
+            listOf(
+                listOf("7", "8", "9", "÷", "(", ")"),
+                listOf("4", "5", "6", "×", "^", "√"),
+                listOf("1", "2", "3", "−", "π", "x"),
+                listOf("0", ".", "=", "+", "⌫", "C"),
+                listOf("y", "z", "t", "↵", "sin", "cos"),
+            ).forEach { keys ->
+                Row(Modifier.fillMaxWidth()) {
+                    keys.forEach { key ->
+                        Box(Modifier.weight(1f).padding(2.dp).height(42.dp)
+                            .border(1.dp, palette.border.toComposeColor(), RoundedCornerShape(8.dp))
+                            .clickable {
+                                expression = when (key) {
+                                    "C" -> ""
+                                    "⌫" -> expression.dropLast(1)
+                                    "÷" -> (expression + "/").take(1200)
+                                    "×" -> (expression + "*").take(1200)
+                                    "−" -> (expression + "-").take(1200)
+                                    "√" -> (expression + "sqrt(").take(1200)
+                                    "π" -> (expression + "pi").take(1200)
+                                    "↵" -> (expression + "\n").take(1200).also { casOperation = "solve_system" }
+                                    "sin", "cos" -> (expression + "$key(").take(1200)
+                                    else -> (expression + key).take(1200)
+                                }
+                            }, contentAlignment = Alignment.Center) {
+                            Text(key, color = palette.text.toComposeColor())
+                        }
+                    }
+                }
+            }
+            listOf(
+                listOf("simplify", "expand", "factor"),
+                listOf("solve", "differentiate", "integrate"),
+                listOf("solve_system"),
+            ).forEach { operations ->
+                Row(Modifier.fillMaxWidth()) {
+                    operations.forEach { operation ->
+                        Text(if (operation == "solve_system") stringResource(R.string.calculator_solve_system)
+                            else operation.replaceFirstChar(Char::uppercase),
+                            color = (if (casOperation == operation) palette.accent else palette.text).toComposeColor(),
+                            modifier = Modifier.clickable { casOperation = operation }.padding(8.dp))
+                    }
+                }
+            }
+            if (casOperation == "solve_system") {
+                Text(stringResource(R.string.calculator_system_hint), color = palette.textDim.toComposeColor())
+            }
+            if (casOperation != "solve_system") when (result) {
+                is com.xnotes.core.math.MathResult.Success -> {
+                    result.exact?.let { exact ->
+                        Row(Modifier.fillMaxWidth().clickable { useExact = true }.padding(9.dp)) {
+                            Text(if (useExact) "✓ " else "", color = palette.accent.toComposeColor())
+                            Text(stringResource(R.string.calculator_exact, exact), color = palette.text.toComposeColor())
+                        }
+                    }
+                    Row(Modifier.fillMaxWidth().clickable { useExact = false }.padding(9.dp)) {
+                        Text(if (!useExact) "✓ " else "", color = palette.accent.toComposeColor())
+                        Text(stringResource(R.string.calculator_numerical, result.numerical),
+                            color = palette.text.toComposeColor())
+                    }
+                }
+                is com.xnotes.core.math.MathResult.Invalid -> Text(result.reason, color = palette.textDim.toComposeColor())
+                is com.xnotes.core.math.MathResult.Unsupported -> Text(result.reason, color = palette.danger.toComposeColor())
+                is com.xnotes.core.math.MathResult.Error -> Text(result.reason, color = palette.danger.toComposeColor())
+            }
+        }
+    }
     listOfNotNull(editor, editor.secondary).forEach { pane ->
         if (pane.pdfConflict != null) {
             com.xnotes.ui.SheetDialog(
@@ -1505,6 +2302,7 @@ private class PaneActions(
     /** Close just this pane, leaving the other one to fill the window. */
     val onClosePane: (Editor) -> Unit,
     val onInsertImage: (Editor, com.xnotes.core.geometry.Pt?) -> Unit,
+    val onCalculator: (Editor) -> Unit,
     val onInsertCanvasImage: (Editor, com.xnotes.core.geometry.Pt?) -> Unit,
     /** Take a photo with the camera app and place it like an inserted picture, on the canvas when [Editor.canvasOpen]. */
     val onTakePhoto: (Editor) -> Unit,
@@ -1515,6 +2313,16 @@ private class PaneActions(
     val onShareAudio: (Editor, com.xnotes.core.model.AudioItem) -> Unit,
     /** Hand a PNG the pane rendered (a selection or a capture) to the share sheet. */
     val onShareImage: (java.io.File) -> Unit,
+    /** Ask OpenAI about a selected image and editable-object context from this pane. */
+    val onAskAi: (Editor, AiSelection) -> Unit,
+    val onRecognizeMath: (Editor, AiSelection) -> Unit,
+    val onCalculateSelection: (Editor, AiSelection) -> Unit,
+    val aiSessions: Map<String, AiAnswerState>,
+    val onBubbleMove: (Editor, String, Double, Double) -> Unit,
+    val onBubbleQuestion: (Editor, AiBubble, String) -> Unit,
+    val onBubbleDelete: (Editor, String) -> Unit,
+    val onBubbleRename: (Editor, String, String) -> Unit,
+    val onBubbleInsert: (Editor, AiBubble, String) -> Unit,
     /** Open a stored note in [Editor]'s pane, as a tap on it in the explorer would. */
     val onOpenFile: (Editor, String) -> Unit,
     val onImportTemplate: () -> Unit,
@@ -1524,6 +2332,200 @@ private class PaneActions(
     val onSavePagesAsImages: (Editor, List<Int>) -> Unit,
     val onInsertPdf: (Editor, Int) -> Unit,
 )
+
+/** Page-attached controls; only the chip and its open panel accept touch. */
+@Composable
+private fun BoxScope.AiBubbleOverlay(editor: Editor, actions: PaneActions, chrome: AiBubbleChrome) {
+    val palette = LocalPalette.current
+    val context = LocalContext.current
+    val density = LocalDensity.current
+    val haptics = LocalHapticFeedback.current
+    var revision by remember(editor) { mutableStateOf(0) }
+    LaunchedEffect(editor) { while (true) { delay(32); revision++ } }
+    @Suppress("UNUSED_VARIABLE") val observed = revision
+    val bubbles = editor.aiDocumentState().bubbles
+    val widthPx = if (editor.canvasOpen) editor.infinite.viewport.widthPx else editor.state.viewportW
+    val heightPx = if (editor.canvasOpen) editor.infinite.viewport.heightPx else editor.state.viewportH
+    for (bubble in bubbles) {
+        val page = bubble.position.pageIndex
+        val point = if (editor.canvasOpen) {
+            editor.infinite.viewport.contentToViewport(com.xnotes.core.geometry.Pt(bubble.position.x, bubble.position.y))
+        } else {
+            if (page == null || page !in editor.state.document.pages.indices) continue
+            editor.state.contentToViewport(editor.state.fromPageSpace(page,
+                com.xnotes.core.geometry.Pt(bubble.position.x, bubble.position.y)))
+        }
+        val scale = if (editor.canvasOpen) editor.infinite.viewport.zoom else editor.state.zoom
+        if (point.x < -210 || point.y < -56 || point.x > widthPx + 56 || point.y > heightPx + 56) continue
+        var dragX by remember(bubble.id) { mutableStateOf(0f) }
+        var dragY by remember(bubble.id) { mutableStateOf(0f) }
+        val session = actions.aiSessions[bubble.id]?.takeIf {
+            it.pane === editor && it.selection.documentId == aiDocumentId(editor)
+        }
+        Row(Modifier.offset { IntOffset((point.x + dragX).roundToInt(), (point.y + dragY).roundToInt()) }
+            .height(42.dp).widthIn(max = 190.dp)
+            .pointerInput(bubble.id, bubble.position, scale) {
+                detectDragGesturesAfterLongPress(
+                    onDragStart = { haptics.performHapticFeedback(HapticFeedbackType.LongPress) },
+                    onDragEnd = {
+                        actions.onBubbleMove(editor, bubble.id, bubble.position.x + dragX / scale,
+                            bubble.position.y + dragY / scale)
+                        dragX = 0f; dragY = 0f
+                    },
+                    onDragCancel = { dragX = 0f; dragY = 0f },
+                ) { change, amount -> change.consume(); dragX += amount.x; dragY += amount.y }
+            }
+            .onGloballyPositioned { chrome.buttonRects[bubble.id] = it.boundsInWindow() }
+            .clip(RoundedCornerShape(21.dp))
+            .background(palette.accent.toComposeColor())
+            .clickable {
+                if (chrome.openId == bubble.id) chrome.close()
+                else { chrome.openId = bubble.id; chrome.panelRect = null }
+            }
+            .padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (session?.busy == true || bubble.pending) {
+                CircularProgressIndicator(Modifier.size(20.dp), color = palette.onAccent.toComposeColor(), strokeWidth = 2.dp)
+            } else Icon(XnotesIcons.magicWand, contentDescription = null, modifier = Modifier.size(20.dp),
+                tint = palette.onAccent.toComposeColor())
+            Spacer(Modifier.width(6.dp))
+            Text(bubble.title.ifBlank { stringResource(R.string.ai_default_bubble_title) },
+                color = palette.onAccent.toComposeColor(), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.widthIn(max = 145.dp))
+        }
+        if (chrome.openId == bubble.id) {
+            val panelWidth = minOf(380.dp, with(density) { widthPx.toDp() })
+            val panelHeight = minOf(510.dp, with(density) { heightPx.toDp() })
+            val panelW = with(density) { panelWidth.toPx() }
+            val panelH = with(density) { panelHeight.toPx() }
+            val x = point.x.coerceIn(0.0, (widthPx - panelW).coerceAtLeast(0f).toDouble())
+            val y = (point.y + with(density) { 46.dp.toPx() }).coerceIn(0.0,
+                (heightPx - panelH).coerceAtLeast(0f).toDouble())
+            var followUp by remember(bubble.id) { mutableStateOf("") }
+            var editingTitle by remember(bubble.id) { mutableStateOf(false) }
+            var titleDraft by remember(bubble.id) { mutableStateOf(bubble.title) }
+            val historyScroll = rememberScrollState()
+            LaunchedEffect(bubble.id, bubble.messages.size) { historyScroll.animateScrollTo(historyScroll.maxValue) }
+            val preview = remember(bubble.imageBase64) {
+                runCatching {
+                    val bytes = android.util.Base64.decode(bubble.imageBase64, android.util.Base64.DEFAULT)
+                    android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+                }.getOrNull()
+            }
+            Column(Modifier.zIndex(1f).offset { IntOffset(x.roundToInt(), y.roundToInt()) }
+                .width(panelWidth).height(panelHeight)
+                .onGloballyPositioned { chrome.panelRect = it.boundsInWindow() }
+                .border(1.dp, palette.border.toComposeColor(), RoundedCornerShape(14.dp))
+                .clip(RoundedCornerShape(14.dp))
+                .background(palette.panel.toComposeColor())
+                .padding(12.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(XnotesIcons.magicWand, contentDescription = null, tint = palette.accent.toComposeColor(),
+                        modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(bubble.title, color = palette.text.toComposeColor(), maxLines = 1,
+                        overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                    Icon(XnotesIcons.edit, contentDescription = stringResource(R.string.ai_edit_bubble_title),
+                        tint = palette.text.toComposeColor(), modifier = Modifier.size(34.dp)
+                            .clickable { titleDraft = bubble.title; editingTitle = !editingTitle }.padding(7.dp))
+                    Icon(XnotesIcons.close, contentDescription = stringResource(R.string.ai_close),
+                        tint = palette.text.toComposeColor(), modifier = Modifier.size(34.dp)
+                            .clickable { chrome.close() }.padding(7.dp))
+                }
+                if (editingTitle) {
+                    OutlinedTextField(titleDraft, { titleDraft = it.take(24) },
+                        modifier = Modifier.fillMaxWidth(), singleLine = true,
+                        label = { Text(stringResource(R.string.ai_bubble_title)) },
+                        supportingText = { Text("${titleDraft.length}/24") })
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Spacer(Modifier.weight(1f))
+                        Icon(XnotesIcons.check, contentDescription = stringResource(R.string.ai_save_title),
+                            tint = palette.accent.toComposeColor(), modifier = Modifier.size(38.dp)
+                                .clickable(enabled = titleDraft.isNotBlank()) {
+                                    actions.onBubbleRename(editor, bubble.id, titleDraft.trim()); editingTitle = false
+                                }.padding(8.dp))
+                    }
+                }
+                Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(historyScroll),
+                    verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(9.dp)) {
+                    if (preview != null) {
+                        Text(stringResource(R.string.ai_original_selection), color = palette.textDim.toComposeColor())
+                        Image(preview, contentDescription = stringResource(R.string.ai_original_selection),
+                            modifier = Modifier.fillMaxWidth().height(115.dp), contentScale = ContentScale.Fit)
+                    }
+                    bubble.messages.forEachIndexed { index, message ->
+                        if (message.role == AiConversationRole.USER) {
+                            Text(stringResource(R.string.ai_you), color = palette.textDim.toComposeColor(), fontSize = 12.sp)
+                            Text(if (index == 0) stringResource(R.string.ai_about_selection) else message.content,
+                                color = palette.text.toComposeColor())
+                        } else {
+                            Text(stringResource(R.string.ai_assistant), color = palette.accent.toComposeColor(), fontSize = 12.sp)
+                            com.xnotes.ui.MarkdownContent(message.content, Modifier.fillMaxWidth())
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(XnotesIcons.copy, contentDescription = stringResource(R.string.copy),
+                                    tint = palette.accent.toComposeColor(), modifier = Modifier.size(36.dp)
+                                        .clickable {
+                                            val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE)
+                                                as android.content.ClipboardManager
+                                            clipboard.setPrimaryClip(android.content.ClipData.newPlainText(
+                                                context.getString(R.string.ai_answer_title), message.content))
+                                        }.padding(8.dp))
+                                Icon(XnotesIcons.redo, contentDescription = stringResource(R.string.ai_regenerate),
+                                    tint = palette.accent.toComposeColor(), modifier = Modifier.size(36.dp)
+                                        .clickable(enabled = session?.busy != true && !bubble.pending) {
+                                            val originalQuestion = bubble.messages.take(index).lastOrNull {
+                                                it.role == AiConversationRole.USER
+                                            }?.content ?: context.getString(R.string.ai_about_selection)
+                                            actions.onBubbleQuestion(editor, bubble, originalQuestion)
+                                        }.padding(8.dp))
+                            }
+                            if (!editor.readOnly) Row(Modifier.fillMaxWidth()
+                                .clickable { actions.onBubbleInsert(editor, bubble, message.content) }
+                                .padding(vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Icon(XnotesIcons.plus, contentDescription = null, tint = palette.accent.toComposeColor(),
+                                    modifier = Modifier.size(18.dp))
+                                Text(stringResource(R.string.ai_insert_into_note), color = palette.accent.toComposeColor(),
+                                    modifier = Modifier.padding(start = 6.dp))
+                            }
+                        }
+                    }
+                    if (session?.busy == true || bubble.pending) {
+                        Text(stringResource(R.string.ai_you), color = palette.textDim.toComposeColor(), fontSize = 12.sp)
+                        Text(session?.question ?: stringResource(R.string.ai_about_selection), color = palette.text.toComposeColor())
+                        if (session?.answer?.isNotBlank() == true) {
+                            Text(stringResource(R.string.ai_assistant), color = palette.accent.toComposeColor(), fontSize = 12.sp)
+                            com.xnotes.ui.MarkdownContent(session.answer, Modifier.fillMaxWidth())
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.width(8.dp))
+                            Text(stringResource(R.string.ai_requesting), color = palette.text.toComposeColor())
+                        }
+                    }
+                    (session?.error ?: bubble.error)?.let { Text(it, color = palette.danger.toComposeColor()) }
+                }
+                if (session?.busy != true && !bubble.pending) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedTextField(followUp, { followUp = it }, modifier = Modifier.weight(1f),
+                            label = { Text(stringResource(R.string.ai_followup_hint)) }, singleLine = true)
+                        Icon(XnotesIcons.arrowUp, contentDescription = stringResource(R.string.ai_send),
+                            tint = if (followUp.isNotBlank()) palette.accent.toComposeColor() else palette.textDim.toComposeColor(),
+                            modifier = Modifier.size(44.dp).clickable(enabled = followUp.isNotBlank()) {
+                                actions.onBubbleQuestion(editor, bubble, followUp); followUp = ""
+                            }.padding(10.dp))
+                    }
+                }
+                Row(Modifier.fillMaxWidth().clickable { actions.onBubbleDelete(editor, bubble.id); chrome.close() },
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Spacer(Modifier.weight(1f))
+                    Icon(XnotesIcons.trash, contentDescription = null, tint = palette.danger.toComposeColor(),
+                        modifier = Modifier.size(18.dp))
+                    Text(stringResource(R.string.ai_delete_bubble), color = palette.danger.toComposeColor(),
+                        modifier = Modifier.padding(6.dp))
+                }
+            }
+        }
+    }
+}
 
 /** A recording's file name when it leaves the app: its name, made safe for any folder, and its format. */
 private fun audioFileName(item: com.xnotes.core.model.AudioItem): String {
@@ -1694,6 +2696,7 @@ private fun PaneBar(editor: Editor, actions: PaneActions, closable: Boolean) {
                 onInsertAudio = { actions.onInsertAudio(editor) },
                 onRecordAudio = { actions.onRecordAudio(editor) },
                 onTakePhoto = { actions.onTakePhoto(editor) },
+                onCalculator = { actions.onCalculator(editor) },
                 tabs = editor.tabs,
             )
         }
@@ -1711,6 +2714,7 @@ private fun PaneBar(editor: Editor, actions: PaneActions, closable: Boolean) {
                 onInsertAudio = { actions.onInsertAudio(editor) },
                 onRecordAudio = { actions.onRecordAudio(editor) },
                 onTakePhoto = { actions.onTakePhoto(editor) },
+                onCalculator = { actions.onCalculator(editor) },
             )
         }
     }
@@ -1738,12 +2742,15 @@ private fun EditorPane(
     val palette = LocalPalette.current
     val focusRequester = remember { FocusRequester() }
     val focused = app.active === editor
+    val bubbleChrome = remember(editor) { AiBubbleChrome() }
+    BackHandler(enabled = focused && bubbleChrome.openId != null) { bubbleChrome.close() }
     val chrome = remember(editor) { com.xnotes.ui.ReadingChrome() }
     val barAway = com.xnotes.ui.toolbarAway(app)
     SideEffect { editor.openInPane = { uri -> actions.onOpenFile(editor, uri) } }
     // This pane owns the keyboard while it is the focused one; (re)grab it as that changes.
     LaunchedEffect(focused, editor.noteOpen) {
         if (focused && editor.noteOpen) runCatching { focusRequester.requestFocus() }
+        if (!focused || !editor.noteOpen) bubbleChrome.close()
     }
     val takeFocus = Modifier.pointerInput(editor) {
         awaitPointerEventScope {
@@ -1754,6 +2761,21 @@ private fun EditorPane(
             }
         }
     }
+    val closeBubbleOnOutside = Modifier
+        .onGloballyPositioned { bubbleChrome.paneCoordinates = it }
+        .pointerInput(editor) {
+            awaitPointerEventScope {
+                while (true) {
+                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                    if (event.type != PointerEventType.Press || bubbleChrome.openId == null) continue
+                    val coordinates = bubbleChrome.paneCoordinates ?: continue
+                    val at = coordinates.localToWindow(event.changes.first().position)
+                    val inside = bubbleChrome.openId?.let { bubbleChrome.buttonRects[it]?.contains(at) } == true ||
+                        bubbleChrome.panelRect?.contains(at) == true
+                    if (!inside) bubbleChrome.close()
+                }
+            }
+        }
     // The colour a swatch drag carries rides over the whole pane, toolbar and page alike.
     Box(modifier) {
         Column(
@@ -1761,6 +2783,7 @@ private fun EditorPane(
                 .fillMaxSize()
                 .background(palette.desk.toComposeColor())
                 .then(takeFocus)
+                .then(closeBubbleOnOutside)
                 .focusRequester(focusRequester)
                 .focusable()
                 .onPreviewKeyEvent { ke ->
@@ -1798,12 +2821,16 @@ private fun EditorPane(
                             onSaveAudio = { actions.onSaveAudio(editor, it) },
                             onShareAudio = { actions.onShareAudio(editor, it) },
                             onShareImage = actions.onShareImage,
+                            onAskAi = { actions.onAskAi(editor, it) },
+                            onRecognizeMath = { actions.onRecognizeMath(editor, it) },
+                            onCalculateSelection = { actions.onCalculateSelection(editor, it) },
                         )
                         com.xnotes.ui.CropOverlay(canvas)
                         com.xnotes.ui.TextStyleBar(canvas)
                         com.xnotes.ui.LongPressMenu(canvas, onInsertImageAt = { c -> actions.onInsertCanvasImage(editor, c) })
                         ZoomPill(canvas)
                         com.xnotes.ui.CanvasDebugOverlay(canvas)
+                        AiBubbleOverlay(editor, actions, bubbleChrome)
                     }
                 }
                 }
@@ -1864,9 +2891,15 @@ private fun EditorPane(
                                 onSaveAudio = { actions.onSaveAudio(editor, it) },
                                 onShareAudio = { actions.onShareAudio(editor, it) },
                                 onShareImage = actions.onShareImage,
+                                onAskAi = { actions.onAskAi(editor, it) },
+                                onRecognizeMath = { actions.onRecognizeMath(editor, it) },
+                                onCalculateSelection = { actions.onCalculateSelection(editor, it) },
                             )
                             com.xnotes.ui.CropOverlay(editor)
-                            com.xnotes.ui.ScreenshotMenu(editor, onShare = actions.onShareImage)
+                            com.xnotes.ui.ScreenshotMenu(editor, onShare = actions.onShareImage,
+                                onAskAi = { actions.onAskAi(editor, it) },
+                                onRecognizeMath = { actions.onRecognizeMath(editor, it) },
+                                onCalculateSelection = { actions.onCalculateSelection(editor, it) })
                             com.xnotes.ui.TextStyleBar(editor)
                             com.xnotes.ui.LongPressMenu(editor, onInsertImageAt = { c -> actions.onInsertImage(editor, c) })
                             com.xnotes.ui.FlowEditMenu(editor)
@@ -1879,6 +2912,7 @@ private fun EditorPane(
                             com.xnotes.ui.FlowTableMenu(editor)
                             com.xnotes.ui.TableChrome(editor)
                             ZoomPill(editor)
+                            AiBubbleOverlay(editor, actions, bubbleChrome)
                         }
                     }
                     // The panel follows the toolbar: floating beside a floating bar, docked beside a docked one.

@@ -117,4 +117,5 @@ fun Document.snapshot(): Document = Document(
     templates = templates,
     templatePackages = templatePackages,
     newPageSize = newPageSize,
+    aiState = aiState?.snapshot(),
 )

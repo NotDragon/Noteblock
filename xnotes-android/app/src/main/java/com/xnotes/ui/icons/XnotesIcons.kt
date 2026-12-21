@@ -169,6 +169,7 @@ object XnotesIcons {
     val page = icon(rect(3.0, 3.0, 18.0, 18.0), "M12 8v8", "M8 12h8")
     // The infinite canvas: a ruled field running past its own edges.
     val canvas = icon(rect(3.0, 3.0, 18.0, 18.0), "M3 9h18", "M3 15h18", "M9 3v18", "M15 3v18")
+    val calculator = icon(roundRect(4.0, 2.0, 16.0, 20.0, 2.0), "M7 7h10", "M8 11h2", "M14 11h2", "M8 15h2", "M14 15h2", "M8 19h2", "M14 19h2")
     // The overview map: the canvas frame opening at its corner for the panel that rests there,
     // which is where the minimap itself sits. Two bare squares one inside the other read as a
     // stacking order instead, and the inner one had no room to breathe.

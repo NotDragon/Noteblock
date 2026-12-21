@@ -47,17 +47,33 @@ class OpenAiResponsesClient(
                 .put("content", message.contextContent ?: message.content))
         }
         val content = JSONArray().put(JSONObject().put("type", "input_text").put("text", request.prompt))
+        if (request.objects.isNotEmpty()) {
+            val objects = JSONArray().apply {
+                request.objects.forEach { selected ->
+                    put(JSONObject().put("kind", selected.kind)
+                        .put("page", selected.page ?: JSONObject.NULL)
+                        .put("bounds", JSONArray().put(selected.bounds.left).put(selected.bounds.top)
+                            .put(selected.bounds.right).put(selected.bounds.bottom))
+                        .put("text", selected.text ?: JSONObject.NULL))
+                }
+            }
+            content.put(JSONObject().put("type", "input_text")
+                .put("text", "Selected editable objects (page coordinates): ${objects}"))
+        }
         request.imageFile?.let { imageFile ->
             val imageBytes = imageFile.length()
             if (imageBytes <= 0L || imageBytes > MAX_IMAGE_BYTES) {
                 throw IOException("The selected image is empty or too large. Try a smaller selection.")
             }
-            val imageData = Base64.encodeToString(imageFile.readBytes(), Base64.NO_WRAP)
+            val bytes = imageFile.readBytes()
+            val imageData = Base64.encodeToString(bytes, Base64.NO_WRAP)
+            val mime = if (bytes.size >= 3 && bytes[0] == 0xff.toByte() && bytes[1] == 0xd8.toByte())
+                "image/jpeg" else "image/png"
             content.put(
                 JSONObject()
                     .put("type", "input_image")
                     .put("detail", "high")
-                    .put("image_url", "data:image/png;base64,$imageData"),
+                    .put("image_url", "data:$mime;base64,$imageData"),
             )
         }
         input.put(JSONObject().put("role", "user").put("content", content))

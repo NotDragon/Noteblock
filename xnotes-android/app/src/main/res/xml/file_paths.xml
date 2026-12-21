@@ -6,4 +6,5 @@
     <cache-path name="clipboard" path="clipboard/" />
     <!-- The camera app writes a photo taken for Insert here; it is read in and deleted. -->
     <cache-path name="camera" path="camera/" />
+    <cache-path name="docx" path="docx/" />
 </paths>

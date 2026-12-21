@@ -14,7 +14,10 @@ The DOCX upload goes from the tablet to CloudConvert, not through Vercel. This a
 Run locally with `python -m pip install -r requirements.txt` and `uvicorn app:app --reload`; Android requires an HTTPS URL, so use a deployed URL for device tests. API routes:
 
 - `POST /api/calculate` with JSON `{"expression":"x^2-5*x+6","operation":"solve"}` and header `X-Noteblock-Token`.
+- For simultaneous equations, use `{"expression":"x+y=3\nx-y=1","operation":"solve_system"}`. Enter 2–4 equations separated by newlines or semicolons; the solver accepts variables `x`, `y`, `z`, and `t`.
 - `POST /api/docx/start` returns a direct upload form and job ID.
 - `GET /api/docx/status/{job_id}` returns processing, finished plus PDF URL, or error.
 
 The service is intentionally not public without `NOTE_API_TOKEN`. Deploy it from your Vercel account after configuring both secrets. Do not commit the secrets.
+
+Handwriting results wrapped in LaTeX `aligned`, `align`, or `cases` environments are accepted for equation systems. `solve` automatically selects the system solver when the input contains multiple equations. Redeploy the service after updating its code to enable these fixes on the tablet.

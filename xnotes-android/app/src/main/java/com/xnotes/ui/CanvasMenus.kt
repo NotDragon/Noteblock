@@ -195,6 +195,8 @@ fun SelectionMenu(
     onShareAudio: ((com.xnotes.core.model.AudioItem) -> Unit)? = null,
     onShareImage: ((java.io.File) -> Unit)? = null,
     onAskAi: ((com.xnotes.ai.AiSelection) -> Unit)? = null,
+    onRecognizeMath: ((com.xnotes.ai.AiSelection) -> Unit)? = null,
+    onCalculateSelection: ((com.xnotes.ai.AiSelection) -> Unit)? = null,
     onShareAi: ((com.xnotes.ai.AiSelection) -> Unit)? = null,
 ) {
     val rect = host.selectionMenuRect ?: return
@@ -309,6 +311,18 @@ fun SelectionMenu(
                         MenuItem(stringResource(R.string.ask_ai_app), XnotesIcons.magicWand) {
                             overflowOpen = false
                             host.selectionForAi()?.let(ask)
+                        }
+                    }
+                    onRecognizeMath?.let { recognize ->
+                        MenuItem(stringResource(R.string.recognize_math), XnotesIcons.calculator) {
+                            overflowOpen = false
+                            host.selectionForAi()?.let(recognize)
+                        }
+                    }
+                    onCalculateSelection?.let { calculate ->
+                        MenuItem(stringResource(R.string.calculate_selection), XnotesIcons.calculator) {
+                            overflowOpen = false
+                            host.selectionForAi()?.let(calculate)
                         }
                     }
                     onShareAi?.let { share ->
@@ -530,13 +544,16 @@ private fun MatchDot(outline: Rgba, selected: Boolean, onClick: () -> Unit) {
  * as an image, place a copy of it beside the capture, or share it.
  */
 @Composable
-fun ScreenshotMenu(editor: Editor, onShare: (java.io.File) -> Unit) {
+fun ScreenshotMenu(editor: Editor, onShare: (java.io.File) -> Unit,
+                   onAskAi: ((com.xnotes.ai.AiSelection) -> Unit)? = null,
+                   onRecognizeMath: ((com.xnotes.ai.AiSelection) -> Unit)? = null,
+                   onCalculateSelection: ((com.xnotes.ai.AiSelection) -> Unit)? = null) {
     val rect = editor.screenshotMenu ?: return
     val palette = LocalPalette.current
     val density = LocalDensity.current
 
     val barHeightPx = with(density) { 44.dp.toPx() }
-    val barWidthPx = with(density) { 270.dp.toPx() }
+    val barWidthPx = with(density) { (270 + (if (onAskAi != null) 50 else 0) + (if (onRecognizeMath != null) 50 else 0) + (if (onCalculateSelection != null) 50 else 0)).dp.toPx() }
     val gap = with(density) { 10.dp.toPx() }
     val centerX = ((rect.left + rect.right) / 2.0).toFloat()
     val xPx = (centerX - barWidthPx / 2f).coerceAtLeast(with(density) { 8.dp.toPx() })
@@ -572,6 +589,21 @@ fun ScreenshotMenu(editor: Editor, onShare: (java.io.File) -> Unit) {
         Box(Modifier.width(1.dp).height(24.dp).background(palette.border.toComposeColor()))
         ActionIcon(XnotesIcons.duplicate, stringResource(R.string.duplicate)) { editor.duplicateScreenshot() }
         ActionIcon(XnotesIcons.share, stringResource(R.string.share)) { editor.screenshotImageForShare()?.let(onShare) }
+        onAskAi?.let { ask ->
+            ActionIcon(XnotesIcons.magicWand, stringResource(R.string.ask_ai_app)) {
+                editor.screenshotForAi()?.let(ask)
+            }
+        }
+        onRecognizeMath?.let { recognize ->
+            ActionIcon(XnotesIcons.calculator, stringResource(R.string.recognize_math)) {
+                editor.screenshotForAi()?.let(recognize)
+            }
+        }
+        onCalculateSelection?.let { calculate ->
+            ActionIcon(XnotesIcons.calculator, stringResource(R.string.calculate_selection)) {
+                editor.screenshotForAi()?.let(calculate)
+            }
+        }
     }
 }
 

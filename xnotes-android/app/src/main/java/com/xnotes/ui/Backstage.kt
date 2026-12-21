@@ -181,6 +181,7 @@ fun Backstage(
     view: BackstageView,
     onSelectView: (BackstageView) -> Unit,
     onImportPdf: () -> Unit,
+    onImportDocx: () -> Unit,
     onOpenFile: (String) -> Unit,
     onPickRoot: () -> Unit,
     onShareFile: (String) -> Unit,
@@ -214,6 +215,7 @@ fun Backstage(
         openFile = onOpenFile,
         pickRoot = onPickRoot,
         importPdf = { if (editor.browseRoot != null) onImportPdf() else onPickRoot() },
+        importDocx = { if (editor.browseRoot != null) onImportDocx() else onPickRoot() },
         shareFile = onShareFile,
         shareFiles = onShareFiles,
         saveCopyFile = onSaveCopyFile,
@@ -806,6 +808,7 @@ private fun NewItemMenuItems(
     onClose: () -> Unit,
     onCreateMode: (CreateMode) -> Unit,
     onImportPdf: () -> Unit,
+    onImportDocx: () -> Unit,
 ) {
     val tint = LocalPalette.current.accent.toComposeColor()
     // Taller and larger than a plain row: this is the explorer's primary create affordance.
@@ -819,6 +822,7 @@ private fun NewItemMenuItems(
     item(XnotesIcons.edit, stringResource(R.string.new_note_menu)) { onCreateMode(CreateMode.FILE) }
     item(XnotesIcons.canvas, stringResource(R.string.new_canvas_menu)) { onCreateMode(CreateMode.CANVAS) }
     item(XnotesIcons.importDoc, stringResource(R.string.import_pdf)) { onImportPdf() }
+    item(XnotesIcons.importDoc, stringResource(R.string.import_word)) { onImportDocx() }
     item(XnotesIcons.newFolder, stringResource(R.string.new_folder_menu)) { onCreateMode(CreateMode.FOLDER) }
 }
 
@@ -827,6 +831,7 @@ private class ExplorerCalls(
     val openFile: (String) -> Unit,
     val pickRoot: () -> Unit,
     val importPdf: () -> Unit,
+    val importDocx: () -> Unit,
     val shareFile: (String) -> Unit,
     val shareFiles: (List<String>) -> Unit,
     val saveCopyFile: (String) -> Unit,
@@ -864,6 +869,7 @@ private fun CreateButton(
     exporting: Boolean,
     onCreateMode: (CreateMode) -> Unit,
     onImportPdf: () -> Unit,
+    onImportDocx: () -> Unit,
     onExport: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -886,7 +892,7 @@ private fun CreateButton(
             )
         }
         DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-            NewItemMenuItems({ menuOpen = false }, onCreateMode, onImportPdf)
+            NewItemMenuItems({ menuOpen = false }, onCreateMode, onImportPdf, onImportDocx)
         }
     }
 }
@@ -1624,6 +1630,7 @@ private fun ExplorerSection(
                         PrimaryButton(XnotesIcons.edit, stringResource(R.string.new_note_menu)) { onCreateMode(CreateMode.FILE) }
                         PrimaryButton(XnotesIcons.canvas, stringResource(R.string.new_canvas_menu)) { onCreateMode(CreateMode.CANVAS) }
                         PrimaryButton(XnotesIcons.importDoc, stringResource(R.string.import_pdf), onClick = calls.importPdf)
+                        PrimaryButton(XnotesIcons.importDoc, stringResource(R.string.import_word), onClick = calls.importDocx)
                     } })
                 }
                 layout == ExplorerLayout.GRID -> GridBody(body, gridState, gridColumns(screenWidthDp, view.tileSize), chipRow, gridTop, Modifier.fillMaxSize())
@@ -1763,7 +1770,7 @@ private fun ExplorerSection(
                     Box(Modifier.floatingBacking(liftNow, CircleShape, floatFill, floatEdge)) {
                         ExplorerIcon(XnotesIcons.more, stringResource(R.string.more)) { moreOpen = true }
                         DropdownMenu(expanded = moreOpen, onDismissRequest = { moreOpen = false }) {
-                            NewItemMenuItems({ moreOpen = false }, onCreateMode, calls.importPdf)
+                            NewItemMenuItems({ moreOpen = false }, onCreateMode, calls.importPdf, calls.importDocx)
                             MenuDivider()
                             clipboard?.let { clip ->
                                 MenuItem(pluralStringResource(R.plurals.paste_items_here, clip.entries.size, clip.entries.size), XnotesIcons.paste, onClick = { moreOpen = false; paste(clip) })
@@ -1861,6 +1868,7 @@ private fun ExplorerSection(
             exporting = selection.isNotEmpty(),
             onCreateMode = onCreateMode,
             onImportPdf = calls.importPdf,
+            onImportDocx = calls.importDocx,
             onExport = {
                 val picked = selection.toList()
                 // A lone folder zips under its own name, anything else under the folder it was picked in.

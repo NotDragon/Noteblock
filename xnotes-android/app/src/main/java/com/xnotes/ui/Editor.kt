@@ -1641,7 +1641,6 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
 
     /** Parse the clipboard's text as markdown and paste it at the caret's font size. */
     fun pasteMarkdownAtCaret() {
-        if (flowText.box != null) return pastePlainAtCaret() // tables, code and quotes have no place in a box
         if (!flowText.active) return
         val text = clipboardText() ?: return
         val caretSize = flowCaretStyle().sizePt
@@ -1655,7 +1654,7 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
             }
         }
         // Pasted tables arrive with their text, so their columns can be fitted up front.
-        val frame = publishedFlow?.frame
+        val frame = flowText.surface.frame
         val page = frame?.caretRect(flowText.selection.end)?.first ?: 0
         frame?.pages?.getOrNull(page)?.contentRect?.w?.let { width ->
             val cells = CellIndex(paras)
@@ -1685,13 +1684,13 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
 
     /**
      * Splice ready-made paragraphs at the caret as one undo step (rich paste). Inside a
-     * table cell they join the cell as plain rich text (a pasted table flattens); in body
-     * text any pasted table gets the empty lines it needs around it.
+     * table cell they join the cell as plain rich text (a pasted table flattens); elsewhere
+     * pasted tables get the empty lines they need around them, including in text boxes.
      */
     private fun insertFlowParagraphs(input: List<Paragraph>) {
         if (input.isEmpty()) return
         flowText.flushBurst()
-        val flow = state.document.flow
+        val flow = flowText.surface.flow
         val ed = FlowEditor(flow)
         val cmds = mutableListOf<Command>()
         val sel = flowText.selection.normalized()
@@ -2151,6 +2150,44 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
         return file
     }
 
+    /** Send the exact screenshot rectangle, including PDF-only areas, to the AI workflow. */
+    fun screenshotForAi(): com.xnotes.ai.AiSelection? {
+        val region = controller.screenshotRect ?: return null
+        val image = renderRegionBitmap(region)
+            ?.let { com.xnotes.platform.ShareFiles.aiPng(appContext, it) }
+        if (image == null) {
+            message = appContext.getString(R.string.err_share_image)
+            return null
+        }
+        val pageIndex = state.pageIndexAtContent(region.center) ?: state.currentPageIndex()
+        val page = state.document.pages.getOrNull(pageIndex)
+        val picked = state.document.pages.flatMapIndexed { index, candidate ->
+            val pageRect = state.pageRects.getOrNull(index) ?: return@flatMapIndexed emptyList()
+            val footprint = state.footprint(candidate)
+            candidate.items.filter { item ->
+                item.paintBounds().translate(pageRect.left - footprint.left, pageRect.top - footprint.top)
+                    .intersects(region)
+            }
+        }
+        val local = if (page != null) state.toPageSpaceRect(pageIndex, region) else region
+        controller.clearScreenshot()
+        controller.switchBackAfterScreenshot()
+        return com.xnotes.ai.AiSelection(
+            image,
+            com.xnotes.ai.AiSelectionContext.prompt(picked) { item ->
+                state.document.pages.indexOfFirst { item in it.items }.takeIf { it >= 0 }?.plus(1)
+            },
+            documentId = "note-${System.identityHashCode(state.document)}",
+            page = pageIndex + 1,
+            anchor = com.xnotes.ai.AiAnchor(local.left, local.top, local.right, local.bottom),
+            pageRef = page,
+            sourceItems = picked,
+            objects = com.xnotes.ai.AiSelectionContext.objects(picked) { item ->
+                state.document.pages.indexOfFirst { item in it.items }.takeIf { it >= 0 }?.plus(1)
+            },
+        )
+    }
+
     // --- crop: a lone picture cut down to part of itself, for good ---
 
     override fun canCropSelection(): Boolean = controller.selectedItems().singleOrNull() is ImageItem
@@ -2251,6 +2288,8 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
             page = anchorPage,
             anchor = com.xnotes.ai.AiAnchor(anchor.left, anchor.top, anchor.right, anchor.bottom),
             pageRef = anchorPageRef,
+            sourceItems = picked,
+            objects = com.xnotes.ai.AiSelectionContext.objects(picked) { pages[it] },
         )
     }
 
@@ -2739,29 +2778,42 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
     fun insertImage(bytes: ByteArray) = insertImageAt(bytes, null)
 
     /** Place an AI answer as an editable text box below the page region that prompted it. */
-    fun insertAiAnswer(answer: String, selection: com.xnotes.ai.AiSelection): Boolean {
-        val index = selection.pageRef?.let { anchorPage -> state.document.pages.indexOfFirst { it === anchorPage } }
-            ?: ((selection.page ?: state.currentPageIndex() + 1) - 1).coerceIn(0, state.document.pages.lastIndex)
+    fun insertAiAnswer(answer: String, selection: com.xnotes.ai.AiSelection? = null,
+                       placement: com.xnotes.ai.AiAnswerPlacement = com.xnotes.ai.AiAnswerPlacement.BELOW_SELECTION,
+                       separateBlocks: Boolean = false): Boolean {
+        if (canvasOpen) return infinite.insertAiAnswer(answer, selection, placement, separateBlocks)
+        val index = selection?.pageRef?.let { anchorPage -> state.document.pages.indexOfFirst { it === anchorPage } }
+            ?: ((selection?.page ?: state.currentPageIndex() + 1) - 1).coerceIn(0, state.document.pages.lastIndex)
         val page = state.document.pages.getOrNull(index) ?: return false
         val defaults = boxDefaults
         val width = (page.width * 0.68).coerceIn(120.0, page.width)
-        val x = selection.anchor.left.coerceIn(0.0, (page.width - width).coerceAtLeast(0.0))
-        val y = (selection.anchor.bottom + 18.0).coerceAtMost((page.height - 24.0).coerceAtLeast(0.0))
-        val item = TextItem(
-            Pt(x + TextItem.PAD_X, y + TextItem.PAD_Y),
-            width - 2 * TextItem.PAD_X,
-            answer,
-            defaults.color ?: defaultTextColor(),
-            defaults.sizePt,
-            defaults.face,
-            textMeasurer,
-        ).also { it.box = defaults.box }
-        page.items.add(item)
-        state.appendToCache(page, item)
-        history.push(com.xnotes.core.history.AddItem(page, item))
+        val x = when (placement) {
+            com.xnotes.ai.AiAnswerPlacement.BELOW_SELECTION -> selection?.anchor?.left ?: (page.width - width) / 2.0
+            com.xnotes.ai.AiAnswerPlacement.PAGE_CENTER -> (page.width - width) / 2.0
+        }.coerceIn(0.0, (page.width - width).coerceAtLeast(0.0))
+        val y = when (placement) {
+            com.xnotes.ai.AiAnswerPlacement.BELOW_SELECTION -> selection?.anchor?.bottom?.plus(18.0) ?: page.height * 0.35
+            com.xnotes.ai.AiAnswerPlacement.PAGE_CENTER -> page.height * 0.35
+        }.coerceAtMost((page.height - 24.0).coerceAtLeast(0.0))
+        val blocks = if (separateBlocks) com.xnotes.ai.AiInsertionBlocks.split(answer)
+            else listOf(answer)
+        if (blocks.isEmpty()) return false
+        var top = y
+        val items = blocks.map { block ->
+            val flow = TextItem.boxFlow(defaults.color ?: defaultTextColor(), defaults.sizePt, defaults.face).also {
+                it.paragraphs.addAll(com.xnotes.core.text.MarkdownParser.parse(block))
+            }
+            TextItem(Pt(x + TextItem.PAD_X, top + TextItem.PAD_Y), width - 2 * TextItem.PAD_X,
+                false, flow, textMeasurer).also { item ->
+                item.box = defaults.box
+                top += item.bounds().h + 12.0
+            }
+        }
+        items.forEach { page.items.add(it); state.appendToCache(page, it) }
+        history.push(com.xnotes.core.history.AddItems(page, items))
         state.document.dirty = true
         refreshContent()
-        controller.selectPlaced(index, listOf(item))
+        controller.selectPlaced(index, items)
         view.requestRender()
         return true
     }
@@ -2781,6 +2833,20 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
     fun aiDocumentState(): com.xnotes.core.model.AiDocumentState =
         if (canvasOpen) infinite.document.aiState ?: com.xnotes.core.model.AiDocumentState()
         else state.document.aiState ?: com.xnotes.core.model.AiDocumentState()
+
+    /** Keep floating AI controls on their page when page indices change. */
+    private fun remapAiPages(map: (Int) -> Int?) {
+        val saved = state.document.aiState ?: return
+        state.document.aiState = saved.copy(bubbles = saved.bubbles.map { bubble ->
+            val old = bubble.position.pageIndex ?: return@map bubble
+            val next = map(old) ?: old.coerceIn(0, state.document.pages.lastIndex)
+            bubble.copy(position = bubble.position.copy(pageIndex = next),
+                anchor = bubble.anchor.copy(pageIndex = next),
+                sourceRefs = bubble.sourceRefs.mapNotNull { ref ->
+                    ref.pageIndex?.let(map)?.let { ref.copy(pageIndex = it) }
+                })
+        })
+    }
 
     /** Convert a viewport point to page-local note coordinates for persistent floating controls. */
     fun viewportToPageSpace(pageIndex: Int, viewport: com.xnotes.core.geometry.Pt): com.xnotes.core.geometry.Pt {
@@ -8239,6 +8305,7 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
         val page = Page(w, h)
         controller.clearSelection() // inserting shifts later page indices; drop any stale item selection
         history.push(AddPage(state.document, page, at).also { it.redo() })
+        remapAiPages { if (it >= at) it + 1 else it }
         bookmarkVersion++
         state.document.dirty = true
         state.relayout()
@@ -8326,7 +8393,9 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
         }
         val index = state.currentPageIndex()
         val page = state.document.pages[index]
+        controller.onAiSourceItemsDeleted?.invoke(page.items)
         history.push(DeletePage(state.document, page, index).also { it.redo() })
+        remapAiPages { if (it == index) null else if (it > index) it - 1 else it }
         bookmarkVersion++
         state.document.dirty = true
         state.invalidatePage(page)
@@ -8840,12 +8909,14 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
             return
         }
         val cmds = ArrayList<Command>()
+        targets.forEach { controller.onAiSourceItemsDeleted?.invoke(pages[it].items) }
         for (i in targets) { // descending, so each removeAt index stays valid and DeletePage stores the original index
             val page = pages[i]
             cmds.add(DeletePage(state.document, page, i).also { it.redo() })
             state.invalidatePage(page)
         }
         history.push(CompositeCommand(cmds))
+        remapAiPages { old -> if (old in targets) null else old - targets.count { it < old } }
         clearPageSelection()
         afterPageEdit()
     }
@@ -8865,6 +8936,7 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
         val viewed = viewedPage()
         val cmd = MovePages(state.document, before, after)
         cmd.redo()
+        remapAiPages { old -> before.getOrNull(old)?.let { page -> after.indexOfFirst { it === page }.takeIf { it >= 0 } } }
         history.push(cmd)
         state.relayout()
         viewed?.let { (page, was) -> state.keepPageInPlace(page, was) }

@@ -520,9 +520,12 @@ class InfiniteEditor(context: Context) : ToolPopupHost, SelectionMenuHost, LongP
     }
 
     /** Delete whatever is selected, as one undoable edit. */
+    var onAiSourceItemsDeleted: ((Collection<com.xnotes.core.model.CanvasItem>) -> Unit)? = null
+
     override fun deleteSelection() {
         val items = selection.items
         if (items.isEmpty()) return
+        onAiSourceItemsDeleted?.invoke(items)
         val command = EraseCanvasItems.capture(document, items)
         document.removeAll(items)
         history.push(command)
@@ -721,6 +724,8 @@ class InfiniteEditor(context: Context) : ToolPopupHost, SelectionMenuHost, LongP
             com.xnotes.ai.AiSelectionContext.prompt(picked) { null },
             documentId = "canvas-${System.identityHashCode(document)}",
             anchor = com.xnotes.ai.AiAnchor(bounds.left, bounds.top, bounds.right, bounds.bottom),
+            sourceItems = picked,
+            objects = com.xnotes.ai.AiSelectionContext.objects(picked) { null },
         )
     }
 
@@ -1761,22 +1766,33 @@ class InfiniteEditor(context: Context) : ToolPopupHost, SelectionMenuHost, LongP
     }
 
     /** Place an AI answer as an editable text box below the region that prompted it. */
-    fun insertAiAnswer(answer: String, aiSelection: com.xnotes.ai.AiSelection): Boolean {
+    fun insertAiAnswer(answer: String, aiSelection: com.xnotes.ai.AiSelection? = null,
+                       placement: com.xnotes.ai.AiAnswerPlacement = com.xnotes.ai.AiAnswerPlacement.BELOW_SELECTION,
+                       separateBlocks: Boolean = false): Boolean {
         val visible = viewport.visibleContentRect()
         val width = (visible.w * 0.68).coerceIn(120.0, 1200.0)
-        val point = com.xnotes.core.geometry.Pt(aiSelection.anchor.left, aiSelection.anchor.bottom + 18.0)
-        val item = TextItem(
-            com.xnotes.core.geometry.Pt(point.x + TextItem.PAD_X, point.y + TextItem.PAD_Y),
-            width - 2 * TextItem.PAD_X,
-            answer,
-            inkColor,
-            TextItem.DEFAULT_POINT_SIZE,
-            TextItem.DEFAULT_FACE,
-            textMeasurer,
-        )
-        document.add(item)
-        history.push(AddCanvasItem(document, item))
-        selection.select(listOf(item))
+        val point = when (placement) {
+            com.xnotes.ai.AiAnswerPlacement.BELOW_SELECTION ->
+                aiSelection?.let { com.xnotes.core.geometry.Pt(it.anchor.left, it.anchor.bottom + 18.0) }
+                    ?: viewport.centerContent
+            com.xnotes.ai.AiAnswerPlacement.PAGE_CENTER -> viewport.centerContent
+        }
+        val blocks = if (separateBlocks) com.xnotes.ai.AiInsertionBlocks.split(answer)
+            else listOf(answer)
+        if (blocks.isEmpty()) return false
+        var top = point.y
+        val items = blocks.map { block ->
+            val flow = TextItem.boxFlow(inkColor, TextItem.DEFAULT_POINT_SIZE, TextItem.DEFAULT_FACE).also {
+                it.paragraphs.addAll(com.xnotes.core.text.MarkdownParser.parse(block))
+            }
+            TextItem(com.xnotes.core.geometry.Pt(point.x + TextItem.PAD_X, top + TextItem.PAD_Y),
+                width - 2 * TextItem.PAD_X, false, flow, textMeasurer).also { item ->
+                top += item.bounds().h + 12.0
+            }
+        }
+        items.forEach(document::add)
+        history.push(com.xnotes.core.infinite.AddCanvasItems(document, items))
+        selection.select(items)
         markDirty()
         refresh()
         publishOverlay()

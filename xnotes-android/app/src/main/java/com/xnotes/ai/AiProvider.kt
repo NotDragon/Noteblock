@@ -11,6 +11,7 @@ data class AiRequest(
     val page: Int?,
     val anchor: AiAnchor,
     val history: List<AiConversationMessage> = emptyList(),
+    val objects: List<AiSelectedObject> = emptyList(),
 )
 
 /** Stable page-space location for keeping an AI response attached to the work it addresses. */

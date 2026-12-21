@@ -22,12 +22,42 @@ class ServiceTests(unittest.TestCase):
         derivative = calculate(Calculation(expression="x^3", operation="differentiate"), self.token)
         self.assertEqual("3*x**2", derivative["exact"])
 
+    def test_simultaneous_equations(self):
+        result = calculate(Calculation(expression="x+y=3\nx-y=1", operation="solve_system"), self.token)
+        self.assertEqual("x = 2, y = 1", result["exact"])
+        self.assertIn("x", result["latex"])
+        three = calculate(Calculation(expression="x+y+z=6\nx-y=0\nz=2", operation="solve_system"), self.token)
+        self.assertEqual("x = 2, y = 2, z = 2", three["exact"])
+        inconsistent = calculate(Calculation(expression="x+y=2\nx+y=3", operation="solve_system"), self.token)
+        self.assertEqual("No solutions", inconsistent["exact"])
+        with self.assertRaises(HTTPException):
+            calculate(Calculation(expression="x+y=3", operation="solve_system"), self.token)
+
     def test_rejects_code_and_unauthorized_requests(self):
         with self.assertRaises(ValueError):
             expression("__import__('os').system('whoami')")
         with self.assertRaises(HTTPException) as error:
             calculate(Calculation(expression="1+1"), "wrong")
         self.assertEqual(401, error.exception.status_code)
+
+    def test_recognized_aligned_system_from_screenshot(self):
+        recognized = "\\begin{aligned}\nx+7&=y-6\\\\\ny^2&=x-5\n\\end{aligned}"
+        expected = calculate(Calculation(expression="x+7=y-6\ny^2=x-5", operation="solve_system"), self.token)
+        self.assertEqual(2, len(expected["exact"].splitlines()))
+        self.assertIn("sqrt(71)*I", expected["exact"])
+        for operation in ("solve", "solve_system"):
+            for source in (recognized, r"\[" + recognized + r"\]", "x+7=y-6\ny^2=x-5"):
+                with self.subTest(operation=operation, source=source):
+                    result = calculate(Calculation(expression=source, operation=operation), self.token)
+                    self.assertEqual(expected, result)
+
+    def test_equation_row_backslashes_are_removed(self):
+        expected = calculate(Calculation(expression="x+7=y-6\ny^2=x-5", operation="solve_system"), self.token)
+        for count in range(1, 5):
+            source = "x+7=y-6" + "\\" * count + "  \r\ny^2=x-5"
+            with self.subTest(backslashes=count):
+                result = calculate(Calculation(expression=source, operation="solve"), self.token)
+                self.assertEqual(expected, result)
 
     @patch("app.cloudconvert")
     def test_docx_job_contract(self, provider):

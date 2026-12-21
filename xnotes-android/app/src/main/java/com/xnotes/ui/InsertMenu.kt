@@ -34,6 +34,7 @@ internal fun InsertButton(
     imageRows: List<InsertRow>,
     onAudioFromFile: () -> Unit,
     onRecord: () -> Unit,
+    extraRows: List<InsertRow> = emptyList(),
     popups: @Composable () -> Unit = {},
 ) {
     var expanded by remember { mutableStateOf(false) }
@@ -57,6 +58,12 @@ internal fun InsertButton(
                 },
             ) { expanded = false; onRecord() }
             InsertMenuRow(XnotesIcons.music, stringResource(R.string.audio_from_file)) { expanded = false; onAudioFromFile() }
+            if (extraRows.isNotEmpty()) {
+                MenuDivider()
+                for (row in extraRows) InsertMenuRow(row.icon, row.label, row.more) {
+                    expanded = false; row.onPick()
+                }
+            }
         }
         popups()
     }

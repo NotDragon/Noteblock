@@ -1420,7 +1420,7 @@ private fun ZipOutputStream.putStored(name: String, file: File, isCancelled: () 
     closeEntry()
 }
 
-private fun readCanvasAiState(input: InputStream, limit: Int = 2 * 1024 * 1024): ByteArray? {
+private fun readCanvasAiState(input: InputStream, limit: Int = 16 * 1024 * 1024): ByteArray? {
     val out = java.io.ByteArrayOutputStream()
     val buffer = ByteArray(8192)
     while (true) {
